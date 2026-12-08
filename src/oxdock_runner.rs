@@ -34,11 +34,6 @@ use term_wm_core::project_tasks::TaskVarContext;
 /// including `EXIT <code>`.
 const SCRIPT_FAILURE_CODE: i32 = 1;
 
-/// Prefix of the root-cause message the interpreter produces for `EXIT`.
-/// The code itself carries no typed payload (it is embedded in an
-/// `anyhow::Error` string), so this prefix is the contract with upstream.
-const EXIT_REQUEST_PREFIX: &str = "EXIT requested with code ";
-
 /// Largest portable process exit code (low 8 bits on Unix).
 const MAX_EXIT_CODE: i32 = 255;
 
@@ -70,32 +65,25 @@ fn ensure_spawner_env() {
 /// Negative values saturate to [`SCRIPT_FAILURE_CODE`] (they cannot name a
 /// process status); values above [`MAX_EXIT_CODE`] saturate to the maximum
 /// instead of relying on OS-level truncation.
-fn clamp_exit_code(code: i32) -> i32 {
+fn clamp_exit_code(code: i64) -> i32 {
     if code < 0 {
         SCRIPT_FAILURE_CODE
-    } else if code > MAX_EXIT_CODE {
+    } else if code > i64::from(MAX_EXIT_CODE) {
         MAX_EXIT_CODE
     } else {
-        code
+        // Bounds checked above: `code` fits in `0..=MAX_EXIT_CODE`.
+        code as i32
     }
 }
 
 /// Extract an explicit `EXIT <code>` request from an interpreter error.
 ///
-/// Only the innermost cause (`root_cause`) is inspected, and it must start
-/// with [`EXIT_REQUEST_PREFIX`]. Outer step context and assertion payloads
-/// may embed that string verbatim, so scanning the full `{e:#}` chain would
-/// hijack unrelated failures into bogus exit codes.
-fn exit_code_from_error(e: &anyhow::Error) -> Option<i32> {
-    e.root_cause()
-        .to_string()
-        .strip_prefix(EXIT_REQUEST_PREFIX)
-        // The root message may carry trailing context on later lines (e.g. a
-        // filesystem snapshot appended by the interpreter), so only the
-        // leading token must parse as the requested code.
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|token| token.parse::<i32>().ok())
-        .map(clamp_exit_code)
+/// Uses the typed [`oxdock::oxdock_core::exit_code_of_diag`] walker, which
+/// finds the outermost `ExitRequest` (or keyed exit-requested diagnostic) in
+/// the `Diagnostic` source chain. Plain message text that merely mentions
+/// `EXIT` never counts, so assertion payloads cannot hijack the exit code.
+fn exit_code_from_error(e: &oxdock::Diagnostic) -> Option<i32> {
+    oxdock::oxdock_core::exit_code_of_diag(e).map(clamp_exit_code)
 }
 
 /// Run an OxDock script file and return its exit code.
@@ -131,8 +119,9 @@ pub fn run_oxdock_script(path: &Path) -> io::Result<i32> {
     let mut cli_args = vec![path.to_string_lossy().into_owned()].into_iter();
     let opts = oxdock::Options::parse(&mut cli_args, &workspace_root).map_err(|e| {
         io::Error::other(format!(
-            "oxdock: cannot resolve script {}: {e:#}",
-            path.display()
+            "oxdock: cannot resolve script {}: {}",
+            path.display(),
+            oxdock::flatten_chain(&e)
         ))
     })?;
     match oxdock::execute(opts, workspace_root) {
@@ -145,10 +134,18 @@ pub fn run_oxdock_script(path: &Path) -> io::Result<i32> {
                 if code == 0 {
                     return Ok(0);
                 }
-                eprintln!("term-wm: oxdock: script {} failed: {e:#}", path.display());
+                eprintln!(
+                    "term-wm: oxdock: script {} failed: {}",
+                    path.display(),
+                    oxdock::flatten_chain(&e)
+                );
                 return Ok(code);
             }
-            eprintln!("term-wm: oxdock: script {} failed: {e:#}", path.display());
+            eprintln!(
+                "term-wm: oxdock: script {} failed: {}",
+                path.display(),
+                oxdock::flatten_chain(&e)
+            );
             Ok(SCRIPT_FAILURE_CODE)
         }
     }
@@ -158,8 +155,8 @@ pub fn run_oxdock_script(path: &Path) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context as _;
     use serial_test::serial;
+    use std::sync::Arc;
 
     /// Write a scratch script under the guarded invocation directory (the
     /// only location the workspace guard accepts) for end-to-end runs.
@@ -270,42 +267,73 @@ mod tests {
         assert_eq!(code, SCRIPT_FAILURE_CODE);
     }
 
-    /// Root-cause parsing accepts a bare `EXIT` request, including through
-    /// outer step-context wrappers.
+    /// Typed exit requests propagate, including through outer step-context
+    /// wrappers. Only the `ExitRequest` source (or keyed exit diagnostic)
+    /// counts, never bare message text.
     #[test]
     fn exit_code_parses_root_cause_only() {
-        let bare = anyhow::anyhow!("EXIT requested with code 42");
+        let bare = oxdock::Diagnostic::new(
+            "test.exit",
+            "outer".to_string(),
+            oxdock::Diagnostic::make_fields(&[]),
+        )
+        .with_source(Arc::new(oxdock::oxdock_core::ExitRequest::new(42)));
         assert_eq!(exit_code_from_error(&bare), Some(42));
-        let wrapped: anyhow::Error = Err::<(), _>(anyhow::anyhow!("EXIT requested with code 7"))
-            .context("step 3 failed")
-            .unwrap_err();
+        let wrapped = oxdock::Diagnostic::new(
+            "test.exit",
+            "outer".to_string(),
+            oxdock::Diagnostic::make_fields(&[]),
+        )
+        .with_source(Arc::new(oxdock::oxdock_core::ExitRequest::new(7)))
+        .with_contexts(vec!["step 3 failed".to_string()]);
         assert_eq!(exit_code_from_error(&wrapped), Some(7));
     }
 
-    /// Outer context containing the `EXIT` string never counts when the root
-    /// cause is a different failure.
+    /// Outer context or assertion text containing the `EXIT` string never
+    /// counts when no typed exit request rides along.
     #[test]
     fn exit_code_rejects_context_poisoning() {
-        let inner = anyhow::anyhow!(
+        let inner = oxdock::Diagnostic::new(
+            "test.assert",
             "ASSERT_CONTAINS did not contain 'no-match'; emitted:\nEXIT requested with code 99"
+                .to_string(),
+            oxdock::Diagnostic::make_fields(&[]),
         );
         assert_eq!(exit_code_from_error(&inner), None);
-        let wrapped: anyhow::Error = Err::<(), _>(anyhow::anyhow!(
+        let wrapped = oxdock::Diagnostic::new(
+            "test.assert",
             "ASSERT_CONTAINS did not contain 'no-match'; emitted:\nEXIT requested with code 99"
-        ))
-        .context("step 1 failed: EXIT requested with code 99")
-        .unwrap_err();
+                .to_string(),
+            oxdock::Diagnostic::make_fields(&[]),
+        )
+        .with_contexts(vec![
+            "step 1 failed: EXIT requested with code 99".to_string(),
+        ]);
         assert_eq!(exit_code_from_error(&wrapped), None);
-        let unrelated = anyhow::anyhow!("boom");
+        let unrelated = oxdock::Diagnostic::new(
+            "test.boom",
+            "boom".to_string(),
+            oxdock::Diagnostic::make_fields(&[]),
+        );
         assert_eq!(exit_code_from_error(&unrelated), None);
     }
 
     /// Parsed codes clamp to a portable process exit range.
     #[test]
     fn exit_code_clamps_to_portable_range() {
-        let negative = anyhow::anyhow!("EXIT requested with code -5");
+        let negative = oxdock::Diagnostic::new(
+            "test.exit",
+            "outer".to_string(),
+            oxdock::Diagnostic::make_fields(&[]),
+        )
+        .with_source(Arc::new(oxdock::oxdock_core::ExitRequest::new(-5)));
         assert_eq!(exit_code_from_error(&negative), Some(SCRIPT_FAILURE_CODE));
-        let huge = anyhow::anyhow!("EXIT requested with code 999");
+        let huge = oxdock::Diagnostic::new(
+            "test.exit",
+            "outer".to_string(),
+            oxdock::Diagnostic::make_fields(&[]),
+        )
+        .with_source(Arc::new(oxdock::oxdock_core::ExitRequest::new(999)));
         assert_eq!(exit_code_from_error(&huge), Some(MAX_EXIT_CODE));
     }
 
