@@ -306,7 +306,9 @@ mod tests {
                 .to_string(),
             oxdock::Diagnostic::make_fields(&[]),
         )
-        .with_contexts(vec!["step 1 failed: EXIT requested with code 99".to_string()]);
+        .with_contexts(vec![
+            "step 1 failed: EXIT requested with code 99".to_string(),
+        ]);
         assert_eq!(exit_code_from_error(&wrapped), None);
         let unrelated = oxdock::Diagnostic::new(
             "test.boom",
