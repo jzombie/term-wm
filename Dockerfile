@@ -31,7 +31,7 @@ RUN cargo fetch
 RUN cargo build --release --bin term-wm
 
 # --- Runtime stage ---
-FROM alpine:3.24
+FROM alpine:3.25
 
 # Layer 1: the window manager binary.
 COPY --from=build /src/term-wm/target/release/term-wm /bin/term-wm
