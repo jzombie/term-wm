@@ -1,0 +1,33 @@
+# First caller of the reusable release pipeline (term-wm#425).
+#
+# Products and artifact formats resolve from the workspace manifest
+# (`workspace.metadata.oxdock` `release_bins` / `release_artifacts`),
+# so this file holds only the pin plus the dispatch surface. Pinned
+# to the pipeline branch while rust-oxdock#379 lands; pin to the
+# release tag once it ships, then cut the first real pre-release.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_version:
+        description: "Version to release (must equal the workspace version)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (no publish, binaries, tag, or release)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    # TODO(term-wm#425): re-pin to the release tag once rust-oxdock#379
+    # lands; the branch pin is temporary.
+    uses: jzombie/rust-oxdock/.github/workflows/release.yml@379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary
+    with:
+      confirm_version: ${{ inputs.confirm_version }}
+      dry_run: ${{ inputs.dry_run }}
+    secrets: inherit

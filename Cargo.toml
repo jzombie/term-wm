@@ -47,6 +47,10 @@ members = [
 ]
 resolver = "2"
 
+[workspace.metadata.oxdock]
+release_bins = ["term-wm"]
+release_artifacts = ["raw"]
+
 [workspace.package]
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
 version = "0.10.20-alpha"
