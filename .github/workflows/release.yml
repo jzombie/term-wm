@@ -24,6 +24,8 @@ jobs:
   release:
     permissions:
       contents: write
+    # TODO(term-wm#425): re-pin to the release tag once rust-oxdock#379
+    # lands; the branch pin is temporary.
     uses: jzombie/rust-oxdock/.github/workflows/release.yml@379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary
     with:
       confirm_version: ${{ inputs.confirm_version }}
