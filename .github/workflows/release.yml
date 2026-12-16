@@ -44,14 +44,20 @@ on:
 
 jobs:
   prepare:
-    # TODO(term-wm#425): re-pin to the release tag once rust-oxdock#379
+    # TODO(term-wm#425): re-pin the uses ref and the pipeline_ref
+    # input below together to the release tag once rust-oxdock#379
     # lands and is tagged with the manifest release configuration;
-    # the branch pin is temporary.
+    # the branch pin is temporary. pipeline_ref must match the
+    # uses pin exactly: for a cross-repo call the pipeline cannot
+    # derive its own ref from this caller workflow ref (that would
+    # name this repo's dispatch branch, which does not exist in
+    # jzombie/rust-oxdock).
     uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
       staging_branch: ${{ inputs.staging_branch }}
+      pipeline_ref: "379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary"
 
   release:
     needs: [prepare]
