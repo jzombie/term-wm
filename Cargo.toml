@@ -48,8 +48,19 @@ members = [
 resolver = "2"
 
 [workspace.metadata.oxdock]
+release_branch = "pre-release"
 release_bins = ["term-wm"]
+release_targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]
 release_artifacts = ["raw"]
+release_build_args = ["--all-features"]
+release_publish_crates_io = true
+release_github_release = true
 
 [workspace.package]
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
