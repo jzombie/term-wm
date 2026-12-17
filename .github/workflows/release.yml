@@ -1,10 +1,29 @@
-# First caller of the reusable release pipeline (term-wm#425).
+# Release pipeline caller (term-wm#425).
 #
-# Products and artifact formats resolve from the workspace manifest
-# (`workspace.metadata.oxdock` `release_bins` / `release_artifacts`),
-# so this file holds only the pin plus the dispatch surface. Pinned
-# to the pipeline branch while rust-oxdock#379 lands; pin to the
-# release tag once it ships, then cut the first real pre-release.
+# The reusable pipeline (resolve, validate, build, stage in
+# `prepare-release.yml`, then publish, tag, and create the GitHub
+# Release in the caller-owned `finalize-release` composite action)
+# configures entirely from `[workspace.metadata.oxdock]` in the
+# root Cargo.toml: release branch, bins, targets, artifact
+# formats, build args, and the crates.io / GitHub Release toggles.
+# No downstream release script is needed; an empty `release_oxfile`
+# selects the pipeline's own Rust release file, which reads the
+# caller manifest. This file therefore holds only the pipeline
+# pin, the dispatch surface, and the finalize job wiring (the
+# `release` environment and its secrets live in repo settings).
+#
+# One-time setup (repo settings, not code): a `pre-release` branch
+# (real publishes dispatch from it), the `release` environment,
+# and a CARGO_REGISTRY_TOKEN secret (repo or environment scoped)
+# for the crates.io publish toggle.
+#
+# Pinned to a release tag in jzombie/rust-oxdock (see the uses
+# pins below, the single source of truth for the pin): the tag
+# must carry the manifest release configuration and the
+# cross-repo pipeline_ref contract. The prepare job pins the tag
+# to a commit SHA at resolve time, so the pipeline cannot shift
+# mid-run. Re-pin all three uses refs and the pipeline_ref input
+# together when this caller next needs newer pipeline behavior.
 name: release
 
 on:
@@ -15,19 +34,55 @@ on:
         required: true
         type: string
       dry_run:
-        description: "Dry run only (no publish, binaries, tag, or release)"
+        description: "Dry run only (no publish, binaries upload, tag, or release)"
         required: false
         default: true
         type: boolean
+      staging_branch:
+        description: "Staging branch real publishes dispatch from (defaults to the resolve output, else pre-release)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  release:
-    permissions:
-      contents: write
-    # TODO(term-wm#425): re-pin to the release tag once rust-oxdock#379
-    # lands; the branch pin is temporary.
-    uses: jzombie/rust-oxdock/.github/workflows/release.yml@379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary
+  prepare:
+    # pipeline_ref must match the uses pin exactly: for a
+    # cross-repo call the pipeline cannot derive its own ref from
+    # this caller workflow ref (that would name this repo's
+    # dispatch branch, which does not exist in jzombie/rust-oxdock).
+    uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@v0.53.0-alpha
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
-    secrets: inherit
+      staging_branch: ${{ inputs.staging_branch }}
+      pipeline_ref: "v0.53.0-alpha"
+
+  release:
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # Pinned to the same tag as the prepare job above; finalize
+      # rejects a ref that drifts from prepare's pinned
+      # pipeline_ref and pipeline_sha.
+      - name: Finalize the release
+        uses: jzombie/rust-oxdock/.github/actions/finalize-release@v0.53.0-alpha
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          staging_branch: ${{ needs.prepare.outputs.staging_branch }}
+          has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+          github_release: ${{ needs.prepare.outputs.github_release }}
+          dry_run: ${{ inputs.dry_run }}
+          pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}
+          commit_sha: ${{ needs.prepare.outputs.commit_sha }}
