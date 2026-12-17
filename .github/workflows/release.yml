@@ -17,11 +17,13 @@
 # and a CARGO_REGISTRY_TOKEN secret (repo or environment scoped)
 # for the crates.io publish toggle.
 #
-# Pinned to the pipeline branch while rust-oxdock#379 lands; the
-# prepare job pins the branch to a commit SHA at resolve time, so
-# a moving branch cannot shift the pipeline mid-run. Re-pin to
-# the first release tag that contains the manifest release
-# configuration once it ships, then cut the first real pre-release.
+# Pinned to a release tag in jzombie/rust-oxdock (see the uses
+# pins below, the single source of truth for the pin): the tag
+# must carry the manifest release configuration and the
+# cross-repo pipeline_ref contract. The prepare job pins the tag
+# to a commit SHA at resolve time, so the pipeline cannot shift
+# mid-run. Re-pin all three uses refs and the pipeline_ref input
+# together when this caller next needs newer pipeline behavior.
 name: release
 
 on:
@@ -47,20 +49,16 @@ permissions:
 
 jobs:
   prepare:
-    # TODO(term-wm#425): re-pin the uses ref and the pipeline_ref
-    # input below together to the release tag once rust-oxdock#379
-    # lands and is tagged with the manifest release configuration;
-    # the branch pin is temporary. pipeline_ref must match the
-    # uses pin exactly: for a cross-repo call the pipeline cannot
-    # derive its own ref from this caller workflow ref (that would
-    # name this repo's dispatch branch, which does not exist in
-    # jzombie/rust-oxdock).
-    uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary
+    # pipeline_ref must match the uses pin exactly: for a
+    # cross-repo call the pipeline cannot derive its own ref from
+    # this caller workflow ref (that would name this repo's
+    # dispatch branch, which does not exist in jzombie/rust-oxdock).
+    uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@v0.53.0-alpha
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
       staging_branch: ${{ inputs.staging_branch }}
-      pipeline_ref: "379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary"
+      pipeline_ref: "v0.53.0-alpha"
 
   release:
     needs: [prepare]
@@ -74,10 +72,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      # TODO(term-wm#425): re-pin to the release tag together with
-      # the prepare job above.
+      # Pinned to the same tag as the prepare job above; finalize
+      # rejects a ref that drifts from prepare's pinned
+      # pipeline_ref and pipeline_sha.
       - name: Finalize the release
-        uses: jzombie/rust-oxdock/.github/actions/finalize-release@379-release-make-rust-releaseyml-caller-ready-for-term-wm-pipeline-checkout-engine-provenance-optional-installers-packagebinary
+        uses: jzombie/rust-oxdock/.github/actions/finalize-release@v0.53.0-alpha
         with:
           version: ${{ needs.prepare.outputs.version }}
           staging_branch: ${{ needs.prepare.outputs.staging_branch }}
