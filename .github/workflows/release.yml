@@ -19,30 +19,39 @@
 # for the crates.io publish toggle.
 #
 # The uses pins below are the single source of truth for the
-# pipeline pin: keep the uses refs and the pipeline_ref input
-# in sync when repinning. The pinned ref must carry the
-# manifest release configuration and the cross-repo pipeline_ref
-# contract. Prepare pins the ref to a commit SHA at resolve
-# time, so the pipeline cannot shift mid-run.
+# pipeline pin. There is no pipeline_ref input to keep in
+# sync on GitHub.com: prepare derives its pin from the
+# called workflow's own job.workflow_ref/job.workflow_sha
+# as invoked (the input exists only as a fallback for
+# runners without that identity, and a supplied value must
+# agree with the derived pin), so the pinned ref must
+# simply carry the manifest release configuration. Prepare
+# records the resolved commit SHA and its internal jobs
+# consume that SHA, but the finalize action's `uses:` ref
+# is resolved separately when the finalize job starts:
+# finalize aborts on drift if a mutable ref (the current
+# `@379-debug` branch pin, or a re-pointed tag) moved in
+# between. Immutability across jobs requires pinning
+# every `uses:` site to a 40-character commit SHA (see
+# the repin checklist below).
 #
 # TODO(pipeline-pin): the pin is the oxdock `379-debug` branch
 # for now, so term-wm tracks the unmerged generic pipeline.
 # Repin checklist, once that branch lands and in any case
 # before any promotion PR to main is opened (do not merge a
 # branch pin into main): replace every `379-debug` with one
-# immutable commit SHA, or the release tag, at all five
-# sites: the prepare `uses:`, the `pipeline_ref:` input,
-# the `release` finalize `uses:`, the `release-dry-run`
-# finalize `uses:`, and the pin in promotion-gate.yml. Then
-# delete these TODO comments. GitHub `uses:` refs cannot
-# take expressions, so the repetition is structural, with
-# this checklist as the single enumeration of sites. A
-# missed site fails closed at run time (finalize rejects
-# pin drift against prepare), but the checklist is the
-# pre-merge guard. Until the repin, each dispatch floats
-# to whatever the branch tip is at resolve time, so live
-# publishes stay on pre-release behind the release
-# environment approval.
+# immutable commit SHA, or the release tag, at all four
+# sites: the prepare `uses:`, the `release` finalize
+# `uses:`, the `release-dry-run` finalize `uses:`, and the
+# pin in promotion-gate.yml. Then delete these TODO
+# comments. GitHub `uses:` refs cannot take expressions,
+# so the repetition is structural, with this checklist as
+# the single enumeration of sites. A missed site fails
+# closed at run time (finalize rejects pin drift against
+# prepare), but the checklist is the pre-merge guard.
+# Until the repin, each dispatch floats to whatever the
+# branch tip is at resolve time, so live publishes stay
+# on pre-release behind the release environment approval.
 name: release
 
 on:
@@ -77,16 +86,14 @@ concurrency:
 
 jobs:
   prepare:
-    # pipeline_ref must match the uses pin exactly: for a
-    # cross-repo call the pipeline cannot derive its own ref from
-    # this caller workflow ref (that would name this repo's
-    # dispatch branch, which does not exist in jzombie/rust-oxdock).
+    # No pipeline_ref input on GitHub.com: prepare derives
+    # the pin from job.workflow_ref/job.workflow_sha (this
+    # workflow as invoked), so this uses ref alone is the pin.
     uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@379-debug
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
       staging_branch: ${{ inputs.staging_branch }}
-      pipeline_ref: "379-debug"
 
   # Real publishes only: a dry run never enters the release
   # environment or loads the publish token. The token is scoped

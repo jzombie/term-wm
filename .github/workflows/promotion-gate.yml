@@ -6,8 +6,8 @@
 #
 # TODO(pipeline-pin): the pin below is the oxdock `379-debug`
 # branch for now. Repin it to an immutable commit SHA, or
-# the release tag, together with release.yml (five sites
-# total, enumerated in that file's checklist) once that
+# the release tag, together with release.yml (four pin
+# sites total, enumerated in that file's checklist) once that
 # branch lands, and in any case before any promotion PR to
 # main is opened: do not merge a branch pin into main, where
 # pull_request_target would run mutable branch code as the
