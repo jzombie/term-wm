@@ -1,0 +1,47 @@
+# Promotion gate caller: the gate logic lives in OxDock's
+# reusable workflow; this file keeps only the triggers for
+# PRs targeting main and the pinned reusable call. The
+# staging branch and required check names come from
+# [workspace.metadata.promotion_gate] in Cargo.toml.
+#
+# TODO(pipeline-pin): the pin below is the oxdock `379-debug`
+# branch for now. Repin it to an immutable commit SHA, or
+# the release tag, together with release.yml (five sites
+# total, enumerated in that file's checklist) once that
+# branch lands, and in any case before any promotion PR to
+# main is opened: do not merge a branch pin into main, where
+# pull_request_target would run mutable branch code as the
+# gate enforcement for every promotion.
+name: promotion-gate
+
+on:
+  pull_request_target:
+    branches: [main]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+  checks: read
+  actions: read
+
+jobs:
+  promotion-gate:
+    name: promotion-gate
+    uses: jzombie/rust-oxdock/.github/workflows/generic-promotion-gate.yml@379-debug
+    with:
+      # Event facts travel as inputs: inside the reusable
+      # workflow the trigger reads as the call, so this caller
+      # is the only place they are faithful. merge_group has
+      # no pull_request payload, so head_sha falls back to
+      # merge_group.head_sha and pr_number to empty (unused
+      # on that event, where HEAD is the synthetic merge).
+      # base_ref mixes shapes by event (short name on PRs,
+      # refs/heads/<target> on merge groups, where ref_name
+      # would be the temporary queue ref instead); the gate
+      # script strips the refs/heads/ prefix defensively.
+      event_name: ${{ github.event_name }}
+      base_ref: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+      base_sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      pr_number: ${{ github.event.pull_request.number || '' }}
+      pr_head_sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}

@@ -1,9 +1,14 @@
 name: docker-build
 
+# Staging-branch CI: full checks run on pre-release pushes and on
+# PRs except those targeting main. promotion-gate.yml covers PRs
+# to main by proving they match the certified pre-release tip.
+# The weekly schedule runs from the default branch.
 on:
   push:
-    branches: [main]
+    branches: [pre-release]
   pull_request:
+    branches-ignore: [main]
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
