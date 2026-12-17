@@ -1,9 +1,13 @@
 name: rust-tests
 
+# Staging-branch CI: full checks run on pre-release pushes and on
+# PRs except those targeting main. promotion-gate.yml covers PRs
+# to main by proving they match the certified pre-release tip.
 on:
   push:
-    branches: [main]
+    branches: [pre-release]
   pull_request:
+    branches-ignore: [main]
   workflow_dispatch:
 
 # Ensure only one run per branch/PR at a time. If new commits are pushed,
@@ -11,6 +15,9 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   test_matrix:

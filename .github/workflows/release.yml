@@ -1,9 +1,10 @@
 # Release pipeline caller (term-wm#425).
 #
 # The reusable pipeline (resolve, validate, build, stage in
-# `prepare-release.yml`, then publish, tag, and create the GitHub
-# Release in the caller-owned `finalize-release` composite action)
-# configures entirely from `[workspace.metadata.oxdock]` in the
+# `generic-prepare-release.yml`, then publish, tag, and create
+# the GitHub Release in the caller-owned
+# `generic-finalize-release` composite action)
+# configures entirely from `[workspace.metadata.release]` in the
 # root Cargo.toml: release branch, bins, targets, artifact
 # formats, build args, and the crates.io / GitHub Release toggles.
 # No downstream release script is needed; an empty `release_oxfile`
@@ -18,11 +19,42 @@
 # for the crates.io publish toggle.
 #
 # The uses pins below are the single source of truth for the
-# pipeline pin: keep all three refs and the pipeline_ref input
-# in sync when repinning. The pinned ref must carry the
-# manifest release configuration and the cross-repo pipeline_ref
-# contract. Prepare pins the ref to a commit SHA at resolve
-# time, so the pipeline cannot shift mid-run.
+# pipeline pin. There is no pipeline_ref input to keep in
+# sync on GitHub.com: prepare derives its pin from the
+# called workflow's own job.workflow_ref/job.workflow_sha
+# as invoked (the input exists only as a fallback for
+# runners without that identity, and a supplied value must
+# agree with the derived pin), so the pinned ref must
+# simply carry the manifest release configuration. Prepare
+# records the resolved commit SHA and its internal jobs
+# consume that SHA, but the finalize action's `uses:` ref
+# is resolved separately when the finalize job starts:
+# finalize aborts on drift if a mutable ref (the current
+# `@pre-release` branch pin, or a re-pointed tag) moved in
+# between. Immutability across jobs requires pinning
+# every `uses:` site to a 40-character commit SHA (see
+# the repin checklist below).
+#
+# TODO(pipeline-pin): the pin is the oxdock `pre-release`
+# branch for now, so term-wm tracks oxdock staging. Do not
+# dispatch until oxdock#386 has landed there: until then
+# that branch does not carry the generic pipeline surfaces
+# named below. Repin checklist, once a release containing
+# them exists and in any case before any promotion PR to
+# main is opened (do not merge a branch pin into main):
+# replace every `@pre-release` pin with one immutable
+# commit SHA, or the release tag, at all four sites: the
+# prepare `uses:`, the `release` finalize
+# `uses:`, the `release-dry-run` finalize `uses:`, and the
+# pin in promotion-gate.yml. Then delete these TODO
+# comments. GitHub `uses:` refs cannot take expressions,
+# so the repetition is structural, with this checklist as
+# the single enumeration of sites. A missed site fails
+# closed at run time (finalize rejects pin drift against
+# prepare), but the checklist is the pre-merge guard.
+# Until the repin, each dispatch floats to whatever the
+# branch tip is at resolve time, so live publishes stay
+# on pre-release behind the release environment approval.
 name: release
 
 on:
@@ -46,42 +78,89 @@ on:
 permissions:
   contents: read
 
+# One release at a time per mode: concurrent dispatches must
+# never race on crates.io publication, tagging, or GitHub
+# Release creation, and dry runs queue separately from live
+# publishes so a trial can never head-of-line block (or be
+# replaced by) a real release.
+concurrency:
+  group: release-${{ inputs.dry_run && 'dry-run' || 'live' }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
-    # pipeline_ref must match the uses pin exactly: for a
-    # cross-repo call the pipeline cannot derive its own ref from
-    # this caller workflow ref (that would name this repo's
-    # dispatch branch, which does not exist in jzombie/rust-oxdock).
-    uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@379-debug
+    # No pipeline_ref input on GitHub.com: prepare derives
+    # the pin from job.workflow_ref/job.workflow_sha (this
+    # workflow as invoked), so this uses ref alone is the pin.
+    uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@pre-release
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
       staging_branch: ${{ inputs.staging_branch }}
-      pipeline_ref: "379-debug"
 
+  # Real publishes only: a dry run never enters the release
+  # environment or loads the publish token. The token is scoped
+  # to the finalize step alone, never to the whole job.
   release:
+    if: ${{ !inputs.dry_run }}
     needs: [prepare]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
 
       # Keep this pin in sync with the prepare job above:
       # finalize rejects a pin that drifts from prepare's pinned
       # pipeline_ref and pipeline_sha.
+      # TODO(pipeline-pin): branch pin for now, see header.
       - name: Finalize the release
-        uses: jzombie/rust-oxdock/.github/actions/finalize-release@379-debug
+        uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@pre-release
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         with:
           version: ${{ needs.prepare.outputs.version }}
           staging_branch: ${{ needs.prepare.outputs.staging_branch }}
           has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
           github_release: ${{ needs.prepare.outputs.github_release }}
-          dry_run: ${{ inputs.dry_run }}
+          dry_run: "false"
+          pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
+          pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}
+          commit_sha: ${{ needs.prepare.outputs.commit_sha }}
+
+  # Dry runs exercise the same finalize action end to end (bundle
+  # verification, publish probe) with no environment gate, no
+  # write permission, and no publish token loaded.
+  release-dry-run:
+    if: ${{ inputs.dry_run }}
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      # Keep this pin in sync with the prepare job above:
+      # finalize rejects a pin that drifts from prepare's pinned
+      # pipeline_ref and pipeline_sha.
+      # TODO(pipeline-pin): branch pin for now, see header.
+      - name: Finalize the release (dry run)
+        uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@pre-release
+        with:
+          version: ${{ needs.prepare.outputs.version }}
+          staging_branch: ${{ needs.prepare.outputs.staging_branch }}
+          has_artifacts: ${{ needs.prepare.outputs.has_artifacts }}
+          github_release: ${{ needs.prepare.outputs.github_release }}
+          dry_run: "true"
           pipeline_ref: ${{ needs.prepare.outputs.pipeline_ref }}
           pipeline_sha: ${{ needs.prepare.outputs.pipeline_sha }}
           commit_sha: ${{ needs.prepare.outputs.commit_sha }}

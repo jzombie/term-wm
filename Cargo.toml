@@ -47,7 +47,7 @@ members = [
 ]
 resolver = "2"
 
-[workspace.metadata.oxdock]
+[workspace.metadata.release]
 release_branch = "pre-release"
 release_bins = ["term-wm"]
 release_targets = [
@@ -61,6 +61,30 @@ release_artifacts = ["raw"]
 release_build_args = ["--all-features"]
 release_publish_crates_io = true
 release_github_release = true
+
+# Promotion to main (separate from the release config above): the staging
+# branch promotions originate from, the branch promotions target, and the
+# check-run names (job `name:` fields in .github/workflows) that must have
+# a successful push run there before a promotion is certified. Keep
+# staging_branch in sync with release_branch above, target_branch in sync
+# with the promotion-gate caller workflow triggers, and required_checks
+# in sync with the staging branch's required status checks.
+#
+# The duplicated staging name is deliberate: the release section names
+# the dispatch origin and this section names the promotion origin, and
+# neither subsystem reads the other's table. They must stay equal, or
+# the gate would certify a branch that releases never dispatch from.
+#
+# Trust boundary: the generic gate reads this section from the base
+# commit on main, never from the staging tip, so a promotion PR cannot
+# rewrite its own gate. Consequence: if a CI job is renamed on
+# pre-release, update required_checks on main first (separate PR or
+# admin bypass); until then the gate fails closed and promotion stalls
+# instead of certifying against a stale check list.
+[workspace.metadata.promotion_gate]
+staging_branch = "pre-release"
+target_branch = "main"
+required_checks = ["test", "coverage (cargo-llvm-cov)", "udeps", "lint (linux tools)", "lint (windows runner)", "build docker image"]
 
 [workspace.package]
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
