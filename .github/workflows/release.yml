@@ -17,13 +17,12 @@
 # and a CARGO_REGISTRY_TOKEN secret (repo or environment scoped)
 # for the crates.io publish toggle.
 #
-# Pinned to a release tag in jzombie/rust-oxdock (see the uses
-# pins below, the single source of truth for the pin): the tag
-# must carry the manifest release configuration and the
-# cross-repo pipeline_ref contract. The prepare job pins the tag
-# to a commit SHA at resolve time, so the pipeline cannot shift
-# mid-run. Re-pin all three uses refs and the pipeline_ref input
-# together when this caller next needs newer pipeline behavior.
+# The uses pins below are the single source of truth for the
+# pipeline pin: keep all three refs and the pipeline_ref input
+# in sync when repinning. The pinned ref must carry the
+# manifest release configuration and the cross-repo pipeline_ref
+# contract. Prepare pins the ref to a commit SHA at resolve
+# time, so the pipeline cannot shift mid-run.
 name: release
 
 on:
@@ -53,12 +52,12 @@ jobs:
     # cross-repo call the pipeline cannot derive its own ref from
     # this caller workflow ref (that would name this repo's
     # dispatch branch, which does not exist in jzombie/rust-oxdock).
-    uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@v0.53.0-alpha
+    uses: jzombie/rust-oxdock/.github/workflows/prepare-release.yml@379-debug
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
       staging_branch: ${{ inputs.staging_branch }}
-      pipeline_ref: "v0.53.0-alpha"
+      pipeline_ref: "379-debug"
 
   release:
     needs: [prepare]
@@ -72,11 +71,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      # Pinned to the same tag as the prepare job above; finalize
-      # rejects a ref that drifts from prepare's pinned
+      # Keep this pin in sync with the prepare job above:
+      # finalize rejects a pin that drifts from prepare's pinned
       # pipeline_ref and pipeline_sha.
       - name: Finalize the release
-        uses: jzombie/rust-oxdock/.github/actions/finalize-release@v0.53.0-alpha
+        uses: jzombie/rust-oxdock/.github/actions/finalize-release@379-debug
         with:
           version: ${{ needs.prepare.outputs.version }}
           staging_branch: ${{ needs.prepare.outputs.staging_branch }}
