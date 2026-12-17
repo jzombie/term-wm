@@ -30,18 +30,21 @@
 # consume that SHA, but the finalize action's `uses:` ref
 # is resolved separately when the finalize job starts:
 # finalize aborts on drift if a mutable ref (the current
-# `@379-debug` branch pin, or a re-pointed tag) moved in
+# `@pre-release` branch pin, or a re-pointed tag) moved in
 # between. Immutability across jobs requires pinning
 # every `uses:` site to a 40-character commit SHA (see
 # the repin checklist below).
 #
-# TODO(pipeline-pin): the pin is the oxdock `379-debug` branch
-# for now, so term-wm tracks the unmerged generic pipeline.
-# Repin checklist, once that branch lands and in any case
-# before any promotion PR to main is opened (do not merge a
-# branch pin into main): replace every `379-debug` with one
-# immutable commit SHA, or the release tag, at all four
-# sites: the prepare `uses:`, the `release` finalize
+# TODO(pipeline-pin): the pin is the oxdock `pre-release`
+# branch for now, so term-wm tracks oxdock staging. Do not
+# dispatch until oxdock#386 has landed there: until then
+# that branch does not carry the generic pipeline surfaces
+# named below. Repin checklist, once a release containing
+# them exists and in any case before any promotion PR to
+# main is opened (do not merge a branch pin into main):
+# replace every `@pre-release` pin with one immutable
+# commit SHA, or the release tag, at all four sites: the
+# prepare `uses:`, the `release` finalize
 # `uses:`, the `release-dry-run` finalize `uses:`, and the
 # pin in promotion-gate.yml. Then delete these TODO
 # comments. GitHub `uses:` refs cannot take expressions,
@@ -89,7 +92,7 @@ jobs:
     # No pipeline_ref input on GitHub.com: prepare derives
     # the pin from job.workflow_ref/job.workflow_sha (this
     # workflow as invoked), so this uses ref alone is the pin.
-    uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@379-debug
+    uses: jzombie/rust-oxdock/.github/workflows/generic-prepare-release.yml@pre-release
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
@@ -117,7 +120,7 @@ jobs:
       # pipeline_ref and pipeline_sha.
       # TODO(pipeline-pin): branch pin for now, see header.
       - name: Finalize the release
-        uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@379-debug
+        uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@pre-release
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         with:
@@ -151,7 +154,7 @@ jobs:
       # pipeline_ref and pipeline_sha.
       # TODO(pipeline-pin): branch pin for now, see header.
       - name: Finalize the release (dry run)
-        uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@379-debug
+        uses: jzombie/rust-oxdock/.github/actions/generic-finalize-release@pre-release
         with:
           version: ${{ needs.prepare.outputs.version }}
           staging_branch: ${{ needs.prepare.outputs.staging_branch }}
