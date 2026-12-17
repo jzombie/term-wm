@@ -42,6 +42,9 @@ on:
         default: ""
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   prepare:
     # TODO(term-wm#425): re-pin the uses ref and the pipeline_ref
