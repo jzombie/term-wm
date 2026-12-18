@@ -47,13 +47,48 @@ members = [
 ]
 resolver = "2"
 
-[workspace.metadata.oxdock]
+[workspace.metadata.release]
+release_branch = "pre-release"
 release_bins = ["term-wm"]
+release_targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]
 release_artifacts = ["raw"]
+release_build_args = ["--all-features"]
+release_publish_crates_io = true
+release_github_release = true
+
+# Promotion to main (separate from the release config above): the staging
+# branch promotions originate from, the branch promotions target, and the
+# check-run names (job `name:` fields in .github/workflows) that must have
+# a successful push run there before a promotion is certified. Keep
+# staging_branch in sync with release_branch above, target_branch in sync
+# with the promotion-gate caller workflow triggers, and required_checks
+# in sync with the staging branch's required status checks.
+#
+# The duplicated staging name is deliberate: the release section names
+# the dispatch origin and this section names the promotion origin, and
+# neither subsystem reads the other's table. They must stay equal, or
+# the gate would certify a branch that releases never dispatch from.
+#
+# Trust boundary: the generic gate reads this section from the base
+# commit on main, never from the staging tip, so a promotion PR cannot
+# rewrite its own gate. Consequence: if a CI job is renamed on
+# pre-release, update required_checks on main first (separate PR or
+# admin bypass); until then the gate fails closed and promotion stalls
+# instead of certifying against a stale check list.
+[workspace.metadata.promotion_gate]
+staging_branch = "pre-release"
+target_branch = "main"
+required_checks = ["test", "coverage (cargo-llvm-cov)", "udeps", "lint (linux tools)", "lint (windows runner)", "build docker image"]
 
 [workspace.package]
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
-version = "0.10.20-alpha"
+version = "0.10.21-alpha"
 edition = "2024"
 repository = "https://github.com/jzombie/term-wm"
 license = "MIT OR Apache-2.0"
@@ -107,27 +142,27 @@ smallvec = "1.15"
 strum = { version = "0.28", features = ["derive"] }
 syn = "3.0.3"
 tempfile = "3.24.0"
-term-clipboard = { path = "crates/term-clipboard", version = "0.10.20-alpha" }
-term-logging = { path = "crates/term-logging", version = "0.10.20-alpha" }
-term-session = { path = "crates/term-session", version = "0.10.20-alpha" }
-term-session-client = { path = "crates/term-session-client", version = "0.10.20-alpha" }
-term-session-mock = { path = "crates/term-session-mock", version = "0.10.20-alpha" }
-term-session-muxio-service-definitions = { path = "crates/term-session-muxio-service-definitions", version = "0.10.20-alpha" }
-term-session-server = { path = "crates/term-session-server", version = "0.10.20-alpha" }
-term-sys-io = { path = "crates/term-sys-io", version = "0.10.20-alpha" }
-term-test-support = { path = "crates/term-test-support", version = "0.10.20-alpha" }
-term-wm-config = { path = "crates/term-wm-config", version = "0.10.20-alpha" }
-term-wm-console = { path = "crates/term-wm-console", version = "0.10.20-alpha" }
-term-wm-core = { path = "crates/term-wm-core", version = "0.10.20-alpha", default-features = false }
-term-wm-crossterm-adapter = { path = "crates/term-wm-crossterm-adapter", version = "0.10.20-alpha" }
-term-wm-events = { path = "crates/term-wm-events", version = "0.10.20-alpha" }
-term-wm-layout-engine = { path = "crates/term-wm-layout-engine", version = "0.10.20-alpha" }
-term-wm-pty-engine = { path = "crates/term-wm-pty-engine", version = "0.10.20-alpha" }
-term-wm-render = { path = "crates/term-wm-render", version = "0.10.20-alpha" }
-term-wm-sys-ui-components = { path = "crates/term-wm-sys-ui-components", version = "0.10.20-alpha" }
-term-wm-ui-components = { path = "crates/term-wm-ui-components", version = "0.10.20-alpha" }
-term-wm-ui-facade = { path = "crates/term-wm-ui-facade", version = "0.10.20-alpha" }
-term-wm-view = { path = "crates/term-wm-view", version = "0.10.20-alpha" }
+term-clipboard = { path = "crates/term-clipboard", version = "0.10.21-alpha" }
+term-logging = { path = "crates/term-logging", version = "0.10.21-alpha" }
+term-session = { path = "crates/term-session", version = "0.10.21-alpha" }
+term-session-client = { path = "crates/term-session-client", version = "0.10.21-alpha" }
+term-session-mock = { path = "crates/term-session-mock", version = "0.10.21-alpha" }
+term-session-muxio-service-definitions = { path = "crates/term-session-muxio-service-definitions", version = "0.10.21-alpha" }
+term-session-server = { path = "crates/term-session-server", version = "0.10.21-alpha" }
+term-sys-io = { path = "crates/term-sys-io", version = "0.10.21-alpha" }
+term-test-support = { path = "crates/term-test-support", version = "0.10.21-alpha" }
+term-wm-config = { path = "crates/term-wm-config", version = "0.10.21-alpha" }
+term-wm-console = { path = "crates/term-wm-console", version = "0.10.21-alpha" }
+term-wm-core = { path = "crates/term-wm-core", version = "0.10.21-alpha", default-features = false }
+term-wm-crossterm-adapter = { path = "crates/term-wm-crossterm-adapter", version = "0.10.21-alpha" }
+term-wm-events = { path = "crates/term-wm-events", version = "0.10.21-alpha" }
+term-wm-layout-engine = { path = "crates/term-wm-layout-engine", version = "0.10.21-alpha" }
+term-wm-pty-engine = { path = "crates/term-wm-pty-engine", version = "0.10.21-alpha" }
+term-wm-render = { path = "crates/term-wm-render", version = "0.10.21-alpha" }
+term-wm-sys-ui-components = { path = "crates/term-wm-sys-ui-components", version = "0.10.21-alpha" }
+term-wm-ui-components = { path = "crates/term-wm-ui-components", version = "0.10.21-alpha" }
+term-wm-ui-facade = { path = "crates/term-wm-ui-facade", version = "0.10.21-alpha" }
+term-wm-view = { path = "crates/term-wm-view", version = "0.10.21-alpha" }
 term-wm-vt100 = "0.16.2-patch7"
 textwrap = "0.16.2"
 thiserror = "2.0.18"
