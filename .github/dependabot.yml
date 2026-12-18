@@ -5,11 +5,20 @@
 
 version: 2
 updates:
+  # Dependency PRs target the staging branch, where CI runs;
+  # they reach main only through the promotion gate.
   - package-ecosystem: "cargo"
     directory: "/" # Location of package manifests
+    target-branch: "pre-release"
     schedule:
       interval: "weekly"
   - package-ecosystem: "docker"
     directory: "/" # Location of Dockerfile
+    target-branch: "pre-release"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "pre-release"
     schedule:
       interval: "weekly"
