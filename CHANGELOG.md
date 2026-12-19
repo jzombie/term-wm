@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [0.10.23-alpha] - 2026-12-19
+
+### Changed
+
+- [ci] Configure generic release installer variant in workspace manifest.
+
 ## [0.10.22-alpha] - 2026-12-19
 
 ### Changed
