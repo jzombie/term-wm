@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [0.10.22-alpha] - 2026-12-19
+
+### Changed
+
+- Maintenance refresh of the automation engine, supporting libraries, and Docker base image with no visible behavior changes (#426, #427, #428, #429, #430, #431).
+
 ## [0.10.21-alpha] - 2026-12-17
 
 ### Added
