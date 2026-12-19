@@ -25,7 +25,7 @@ on:
 jobs:
   release:
     permissions: {contents: write}
-    uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@0.55.0-alpha
+    uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@v0.55.0-alpha
     with:
       confirm_version: ${{ inputs.confirm_version }}
       dry_run: ${{ inputs.dry_run }}
