@@ -198,7 +198,9 @@ impl AsciiImageComponent {
 
     pub fn load_svg_from_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
         let options = usvg::Options::default();
-        let tree = usvg::Tree::from_data(bytes, &options).map_err(|err| err.to_string())?;
+        let resolvers = usvg::Resolvers::default();
+        let tree =
+            usvg::Tree::from_data(bytes, &options, &resolvers).map_err(|err| err.to_string())?;
         let size = tree.size().to_int_size();
         if size.width() == 0 || size.height() == 0 {
             return Err("invalid svg size".to_string());
