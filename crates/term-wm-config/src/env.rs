@@ -359,6 +359,52 @@ mod tests {
         }
     }
 
+    /// Shared failure text for the yanked-crate policy tripwire below.
+    const YANKED_DENY_REGRESSION_MSG: &str = "CRITICAL REGRESSION: the committed cargo-deny policy no longer denies yanked crates! Cargo only warns about a yanked lockfile pin at publish time and still builds it, so `deny.toml` must keep `[advisories] yanked = \"deny\"` for `cargo deny check` in CI to fail on one. Fix by restoring that line (or, if the pin itself is yanked, `cargo update -p <crate>@<yanked-version> --precise <version>`).";
+
+    /// Guards the committed `deny.toml` yanked-crate policy: deletion
+    /// of the file, or downgrading `yanked` to `warn`/`allow`, would
+    /// silently restore cargo-deny's warn-only default and let CI
+    /// build on a yanked release again. Comment lines are ignored so
+    /// explanatory prose can never satisfy (or trip) the check.
+    #[test]
+    #[serial(env)]
+    fn deny_config_denies_yanked_crates() {
+        // Same workspace-root derivation as
+        // `cargo_config_remains_pure_of_local_overrides`: two parents up
+        // from this crate's manifest dir is the workspace root.
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let workspace_root = std::path::Path::new(manifest_dir)
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("crate lives directly under <workspace>/crates");
+
+        let deny_path = workspace_root.join("deny.toml");
+        let raw = std::fs::read_to_string(&deny_path).unwrap_or_else(|e| {
+            panic!(
+                "CRITICAL REGRESSION: could not read the committed cargo-deny \
+                 policy at {}: {e}. The file must stay version controlled next \
+                 to Cargo.lock so CI's `cargo deny check` enforces it.",
+                deny_path.display()
+            )
+        });
+
+        let effective = raw
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            effective.contains("yanked = \"deny\""),
+            "{YANKED_DENY_REGRESSION_MSG}"
+        );
+        assert!(
+            !effective.contains("yanked = \"warn\"") && !effective.contains("yanked = \"allow\""),
+            "{YANKED_DENY_REGRESSION_MSG}"
+        );
+    }
+
     #[test]
     #[serial(env)]
     fn no_session_persistence_false_when_unset() {
