@@ -178,6 +178,91 @@ pub fn render_scrollbar_oriented(
     scrollbar.render(area, buffer, &mut state);
 }
 
+/// Prepare an overlaid scrollbar rect for painting. Wide glyphs span
+/// two columns on one row, so per row: blank a width-2 lead cell
+/// immediately left of the rect (its continuation cell is the rect's
+/// first cell, about to be overwritten), reset a cell immediately
+/// right of the rect when the rect's last cell is a width-2 lead
+/// (its continuation would otherwise stay orphaned as `Skip`), then
+/// reset the rect's own cells. Styles of scrubbed neighbors survive.
+fn scrub_overlay_rect(buffer: &mut ratatui::buffer::Buffer, rect: Rect) {
+    use unicode_width::UnicodeWidthStr;
+    let rect = rect.intersection(buffer.area);
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let right_x = rect.x.saturating_add(rect.width);
+    let last_x = right_x.saturating_sub(1);
+    for y in rect.y..rect.y.saturating_add(rect.height) {
+        if rect.x > buffer.area.x {
+            let lx = rect.x - 1;
+            let left_wide = buffer
+                .cell((lx, y))
+                .is_some_and(|c| UnicodeWidthStr::width(c.symbol()) > 1);
+            if left_wide && let Some(prev) = buffer.cell_mut((lx, y)) {
+                prev.set_symbol(" ");
+            }
+        }
+        let right_wide = buffer
+            .cell((last_x, y))
+            .is_some_and(|c| UnicodeWidthStr::width(c.symbol()) > 1);
+        if right_wide
+            && right_x < buffer.area.right()
+            && let Some(next) = buffer.cell_mut((right_x, y))
+        {
+            let style = next.style();
+            next.reset();
+            next.set_style(style);
+        }
+        for x in rect.x..right_x {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.reset();
+            }
+        }
+    }
+}
+
+/// Unclipped scrollbar hit/paint rects (signed screen coordinates).
+/// The vertical bar hugs the area's last column and spans the inner
+/// height; the horizontal bar mirrors it. In overlay mode with both
+/// bars active each surrenders the shared corner cell. Zero-length
+/// results (1-cell axis shrunk by the corner rule) become `None`.
+#[allow(clippy::too_many_arguments)]
+fn scrollbar_layout_rects(
+    reserve_space: bool,
+    area: LayoutRect,
+    inner_area: LayoutRect,
+    show_v: bool,
+    show_h: bool,
+) -> (Option<LayoutRect>, Option<LayoutRect>) {
+    let both_overlay = !reserve_space && show_v && show_h;
+    let v = (show_v && area.width > 0).then(|| LayoutRect {
+        x: area
+            .x
+            .saturating_add(i32::from(area.width.saturating_sub(1))),
+        y: inner_area.y,
+        width: 1,
+        height: if both_overlay {
+            inner_area.height.saturating_sub(1)
+        } else {
+            inner_area.height
+        },
+    });
+    let h = (show_h && area.height > 0).then(|| LayoutRect {
+        x: inner_area.x,
+        y: area
+            .y
+            .saturating_add(i32::from(area.height.saturating_sub(1))),
+        width: if both_overlay {
+            inner_area.width.saturating_sub(1)
+        } else {
+            inner_area.width
+        },
+        height: 1,
+    });
+    (v.filter(|r| r.height > 0), h.filter(|r| r.width > 0))
+}
+
 // --- Internal Math ---
 
 #[allow(dead_code)]
@@ -242,6 +327,12 @@ pub struct ScrollViewComponent<C> {
     v_drag: ScrollbarDrag,
     h_drag: ScrollbarDrag,
     keyboard_mode: ScrollKeyMode,
+    /// Reserve a 1-cell lane for the scrollbar by shrinking the child
+    /// area. Terminal panes disable this: resizing their PTY whenever
+    /// focus (direct-input) flips would force the hosted app through
+    /// a ±1-column resize and repaint cycle. Their scrollbar overlays
+    /// the last column instead.
+    reserve_scrollbar_space: bool,
 }
 
 impl<C: Component<TermWmAction>> ScrollViewComponent<C> {
@@ -252,11 +343,17 @@ impl<C: Component<TermWmAction>> ScrollViewComponent<C> {
             v_drag: ScrollbarDrag::new(),
             h_drag: ScrollbarDrag::new(),
             keyboard_mode: ScrollKeyMode::Full,
+            reserve_scrollbar_space: true,
         }
     }
 
     pub fn set_keyboard_mode(&mut self, mode: ScrollKeyMode) {
         self.keyboard_mode = mode;
+    }
+
+    /// Opt out of reserving a scrollbar lane (see the field doc).
+    pub fn set_reserve_scrollbar_space(&mut self, reserve: bool) {
+        self.reserve_scrollbar_space = reserve;
     }
 
     pub fn set_sticky_bottom(&mut self, sticky: bool) {
@@ -278,10 +375,10 @@ impl<C: Component<TermWmAction>> ScrollViewComponent<C> {
         let mut view_w = area.width;
         let mut view_h = area.height;
 
-        if needs_vertical && view_w > 0 {
+        if needs_vertical && self.reserve_scrollbar_space && view_w > 0 {
             view_w = view_w.saturating_sub(1);
         }
-        if needs_horizontal && view_h > 0 {
+        if needs_horizontal && self.reserve_scrollbar_space && view_h > 0 {
             view_h = view_h.saturating_sub(1);
         }
 
@@ -310,48 +407,40 @@ impl<C: Component<TermWmAction>> ScrollViewComponent<C> {
         // Vertical scrollbar: assumes it is immediately to the right of viewport
         let current_off_y = self.scroll_state.borrow().offset_y;
         let current_off_x = { self.scroll_state.borrow().offset_x };
-        if content_h > va.height as usize {
-            let sb_area = LayoutRect {
-                x: va.x.saturating_add(i32::from(va.width)),
-                y: va.y,
-                width: 1,
-                height: va.height,
-            };
-            if let Some(new_off) = self.v_drag.handle_mouse(
+        let show_v = va.width > 0 && va.height > 0 && content_h > va.height as usize;
+        let show_h = va.width > 0 && va.height > 0 && content_w > va.width as usize;
+        let (sb_v, sb_h) =
+            scrollbar_layout_rects(self.reserve_scrollbar_space, sa, va, show_v, show_h);
+        if let Some(sb_area) = sb_v
+            && let Some(new_off) = self.v_drag.handle_mouse(
                 mouse,
                 sb_area,
                 content_h,
                 va.height as usize,
                 current_off_y,
                 ScrollbarAxis::Vertical,
-            ) {
-                let mut st = self.scroll_state.borrow_mut();
-                st.offset_y = new_off;
-                st.pending_offset_y = Some(new_off);
-                return EventResult::Consumed;
-            }
+            )
+        {
+            let mut st = self.scroll_state.borrow_mut();
+            st.offset_y = new_off;
+            st.pending_offset_y = Some(new_off);
+            return EventResult::Consumed;
         }
 
-        if content_w > va.width as usize {
-            let sb_area = LayoutRect {
-                x: va.x,
-                y: va.y.saturating_add(i32::from(va.height)),
-                width: va.width,
-                height: 1,
-            };
-            if let Some(new_off) = self.h_drag.handle_mouse(
+        if let Some(sb_area) = sb_h
+            && let Some(new_off) = self.h_drag.handle_mouse(
                 mouse,
                 sb_area,
                 content_w,
                 va.width as usize,
                 current_off_x,
                 ScrollbarAxis::Horizontal,
-            ) {
-                let mut st = self.scroll_state.borrow_mut();
-                st.offset_x = new_off;
-                st.pending_offset_x = Some(new_off);
-                return EventResult::Consumed;
-            }
+            )
+        {
+            let mut st = self.scroll_state.borrow_mut();
+            st.offset_x = new_off;
+            st.pending_offset_x = Some(new_off);
+            return EventResult::Consumed;
         }
 
         // Wheel follows the mouse-capture decision, not keyboard direct mode:
@@ -443,7 +532,26 @@ impl<C: Component<TermWmAction>> Component<TermWmAction> for ScrollViewComponent
             st.last_needs_horizontal
         };
 
+        // Discarded passes must not leak hitboxes: roll the registry
+        // back alongside the buffer reset on every retry.
+        let hitbox_checkpoint = registry.checkpoint();
         loop {
+            // Retry passes re-render the child at a different size into
+            // the same buffer. Clear the area first so cells from the
+            // previous pass (e.g. in a just-released scrollbar lane)
+            // cannot survive into the final composition.
+            if attempt > 0 {
+                registry.rollback(hitbox_checkpoint);
+                let area_rect = layout_rect_to_clipped_rect(area);
+                let visible = area_rect.intersection(backend.buffer.area);
+                for y in visible.y..visible.y.saturating_add(visible.height) {
+                    for x in visible.x..visible.x.saturating_add(visible.width) {
+                        if let Some(cell) = backend.buffer.cell_mut((x, y)) {
+                            cell.reset();
+                        }
+                    }
+                }
+            }
             let inner_area = self.compute_layout(area, needs_vertical, needs_horizontal);
 
             {
@@ -531,11 +639,13 @@ impl<C: Component<TermWmAction>> Component<TermWmAction> for ScrollViewComponent
 
             let drop_vertical = has_vertical_reserved && !needs_vertical && area.width > 0;
             let drop_horizontal = has_horizontal_reserved && !needs_horizontal && area.height > 0;
-            let retry_vertical =
-                (needs_vertical && !has_vertical_reserved && area.width > 0) || drop_vertical;
-            let retry_horizontal =
-                (needs_horizontal && !has_horizontal_reserved && area.height > 0)
-                    || drop_horizontal;
+            // Without reservation the child size never changes, so a
+            // scrollbar transition needs no retry pass.
+            let retry_vertical = self.reserve_scrollbar_space
+                && ((needs_vertical && !has_vertical_reserved && area.width > 0) || drop_vertical);
+            let retry_horizontal = self.reserve_scrollbar_space
+                && ((needs_horizontal && !has_horizontal_reserved && area.height > 0)
+                    || drop_horizontal);
 
             // Trigger a re-render in the exact same frame if offsets snapped
             if (retry_vertical || retry_horizontal || offset_changed) && attempt + 1 < max_attempts
@@ -552,40 +662,53 @@ impl<C: Component<TermWmAction>> Component<TermWmAction> for ScrollViewComponent
             }
 
             if !ctx.keyboard_direct() {
-                // Clipped Rect for scrollbar rendering (ratatui Scrollbar needs unsigned Rect)
-                let area_rect = layout_rect_to_clipped_rect(area);
-                if needs_vertical {
-                    let sb_area = Rect {
-                        x: area_rect.x + area_rect.width.saturating_sub(1),
-                        y: area_rect.y,
-                        width: 1,
-                        height: inner_area.height,
-                    };
-                    render_scrollbar_oriented(
-                        &mut backend.buffer,
-                        sb_area,
-                        content_h,
-                        inner_area.height as usize,
-                        off_y,
-                        ScrollbarOrientation::VerticalRight,
-                    );
+                // Unclipped bar rects first, then clip each against the
+                // buffer: partially or fully off-screen areas must
+                // paint only their visible slice, never bleed onto
+                // unrelated cells.
+                let show_v = needs_vertical && inner_area.width > 0 && inner_area.height > 0;
+                let show_h = needs_horizontal && inner_area.width > 0 && inner_area.height > 0;
+                let (sb_v, sb_h) = scrollbar_layout_rects(
+                    self.reserve_scrollbar_space,
+                    area,
+                    inner_area,
+                    show_v,
+                    show_h,
+                );
+                if let Some(sb_layout) = sb_v {
+                    let sb_area =
+                        layout_rect_to_clipped_rect(sb_layout).intersection(backend.buffer.area);
+                    if sb_area.width > 0 && sb_area.height > 0 {
+                        if !self.reserve_scrollbar_space {
+                            scrub_overlay_rect(&mut backend.buffer, sb_area);
+                        }
+                        render_scrollbar_oriented(
+                            &mut backend.buffer,
+                            sb_area,
+                            content_h,
+                            inner_area.height as usize,
+                            off_y,
+                            ScrollbarOrientation::VerticalRight,
+                        );
+                    }
                 }
 
-                if needs_horizontal {
-                    let sb_area = Rect {
-                        x: area_rect.x,
-                        y: area_rect.y + area_rect.height.saturating_sub(1),
-                        width: inner_area.width,
-                        height: 1,
-                    };
-                    render_scrollbar_oriented(
-                        &mut backend.buffer,
-                        sb_area,
-                        content_w,
-                        inner_area.width as usize,
-                        off_x,
-                        ScrollbarOrientation::HorizontalBottom,
-                    );
+                if let Some(sb_layout) = sb_h {
+                    let sb_area =
+                        layout_rect_to_clipped_rect(sb_layout).intersection(backend.buffer.area);
+                    if sb_area.width > 0 && sb_area.height > 0 {
+                        if !self.reserve_scrollbar_space {
+                            scrub_overlay_rect(&mut backend.buffer, sb_area);
+                        }
+                        render_scrollbar_oriented(
+                            &mut backend.buffer,
+                            sb_area,
+                            content_w,
+                            inner_area.width as usize,
+                            off_x,
+                            ScrollbarOrientation::HorizontalBottom,
+                        );
+                    }
                 }
             }
 
@@ -1703,6 +1826,494 @@ mod tests {
 
         let inner = sv.compute_layout(area, true, false);
         assert_eq!(inner.width, 79);
+    }
+
+    struct WidthRecorder {
+        last_width: u16,
+    }
+    impl Component<TermWmAction> for WidthRecorder {
+        fn render(
+            &mut self,
+            _backend: &mut dyn term_wm_render::RenderBackend,
+            area: LayoutRect,
+            _ctx: &ComponentContext,
+            _registry: &mut term_wm_core::hitbox_registry::HitboxRegistry,
+        ) {
+            self.last_width = area.width;
+        }
+        fn handle_events(
+            &mut self,
+            _event: &Event,
+            _ctx: &ComponentContext,
+        ) -> EventResult<TermWmAction> {
+            EventResult::Ignored
+        }
+    }
+
+    #[test]
+    fn reserve_scrollbar_space_false_keeps_child_full_width() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = term_wm_core::components::ComponentContext::new(true);
+        for reserve in [true, false] {
+            let mut sv = ScrollViewComponent::new(WidthRecorder { last_width: 0 });
+            sv.set_reserve_scrollbar_space(reserve);
+            sv.scroll_state.borrow_mut().content_width = 80;
+            sv.scroll_state.borrow_mut().content_height = 100;
+            let inner = sv.compute_layout(area, true, false);
+            assert_eq!(
+                inner.width,
+                if reserve { 79 } else { 80 },
+                "reserve={reserve}"
+            );
+            let rect = crate::helpers::layout_rect_to_clipped_rect(area);
+            let buffer = ratatui::buffer::Buffer::empty(rect);
+            let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+            let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+            sv.render(&mut backend, area, &ctx, &mut registry);
+            assert_eq!(
+                sv.content.borrow().last_width,
+                inner.width,
+                "child rendered width reserve={reserve}"
+            );
+        }
+    }
+
+    struct WideGlyphWriter;
+    impl Component<TermWmAction> for WideGlyphWriter {
+        fn render(
+            &mut self,
+            backend: &mut dyn term_wm_render::RenderBackend,
+            area: LayoutRect,
+            _ctx: &ComponentContext,
+            _registry: &mut term_wm_core::hitbox_registry::HitboxRegistry,
+        ) {
+            let backend = crate::helpers::downcast_ratatui(backend);
+            // Width-2 glyph whose continuation cell is the last column.
+            backend.buffer.set_string(
+                area.x
+                    .saturating_add(i32::from(area.width.saturating_sub(2))) as u16,
+                area.y.saturating_add(2) as u16,
+                "漢",
+                ratatui::style::Style::default(),
+            );
+        }
+        fn handle_events(
+            &mut self,
+            _event: &Event,
+            _ctx: &ComponentContext,
+        ) -> EventResult<TermWmAction> {
+            EventResult::Ignored
+        }
+    }
+
+    struct WideAt {
+        column: u16,
+        row: u16,
+        bg: ratatui::style::Color,
+    }
+    impl Component<TermWmAction> for WideAt {
+        fn render(
+            &mut self,
+            backend: &mut dyn term_wm_render::RenderBackend,
+            _area: LayoutRect,
+            _ctx: &ComponentContext,
+            _registry: &mut term_wm_core::hitbox_registry::HitboxRegistry,
+        ) {
+            let backend = crate::helpers::downcast_ratatui(backend);
+            // Mirror TerminalComponent: per-cell symbol+style, with the
+            // continuation cell styled alike and marked Skip.
+            let style = ratatui::style::Style::default().bg(self.bg);
+            if let Some(lead) = backend.buffer.cell_mut((self.column, self.row)) {
+                lead.set_symbol("漢").set_style(style);
+            }
+            if let Some(cont) = backend.buffer.cell_mut((self.column + 1, self.row)) {
+                cont.set_symbol(" ").set_style(style);
+                cont.set_diff_option(ratatui::buffer::CellDiffOption::Skip);
+            }
+        }
+        fn handle_events(
+            &mut self,
+            _event: &Event,
+            _ctx: &ComponentContext,
+        ) -> EventResult<TermWmAction> {
+            EventResult::Ignored
+        }
+    }
+
+    #[test]
+    fn overlay_horizontal_bar_preserves_wide_glyph_on_row_above() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = ComponentContext::new(true);
+        let mut sv = ScrollViewComponent::new(WideAt {
+            column: 10,
+            row: 8,
+            bg: ratatui::style::Color::Reset,
+        });
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_width = 200;
+        sv.scroll_state.borrow_mut().content_height = 10;
+        let rect = crate::helpers::layout_rect_to_clipped_rect(area);
+        let buffer = ratatui::buffer::Buffer::empty(rect);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+        let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        sv.render(&mut backend, area, &ctx, &mut registry);
+        assert_eq!(
+            backend.buffer.cell((10, 8)).expect("glyph cell").symbol(),
+            "漢",
+            "row above the horizontal bar must not be scrubbed"
+        );
+    }
+
+    #[test]
+    fn overlay_corner_continuation_loses_skip_keeps_bg() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = ComponentContext::new(true);
+        let mut sv = ScrollViewComponent::new(WideAt {
+            column: 78,
+            row: 9,
+            bg: ratatui::style::Color::Red,
+        });
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_width = 200;
+        sv.scroll_state.borrow_mut().content_height = 100;
+        let rect = crate::helpers::layout_rect_to_clipped_rect(area);
+        let buffer = ratatui::buffer::Buffer::empty(rect);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+        let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        sv.render(&mut backend, area, &ctx, &mut registry);
+
+        let corner = backend.buffer.cell((79, 9)).expect("corner cell");
+        assert_eq!(corner.symbol(), " ");
+        assert_eq!(
+            corner.diff_option,
+            ratatui::buffer::CellDiffOption::None,
+            "orphaned continuation must lose its Skip flag"
+        );
+        assert_eq!(
+            corner.bg,
+            ratatui::style::Color::Red,
+            "corner keeps the wide glyph's background"
+        );
+        let bar = backend.buffer.cell((78, 9)).expect("bar cell");
+        assert!(
+            ["═", "▄", "◄", "►"].contains(&bar.symbol()),
+            "bar paints over the lead cell, got {:?}",
+            bar.symbol()
+        );
+    }
+
+    #[test]
+    fn off_screen_left_paints_no_phantom_scrollbar() {
+        let area = LayoutRect {
+            x: -85,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = ComponentContext::new(true);
+        let mut sv = ScrollViewComponent::new(WidthRecorder { last_width: 0 });
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_height = 100;
+        let rect = Rect::new(0, 0, 80, 24);
+        let buffer = ratatui::buffer::Buffer::empty(rect);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+        let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        sv.render(&mut backend, area, &ctx, &mut registry);
+        for y in 0..24 {
+            assert_eq!(
+                backend.buffer.cell((0, y)).expect("column 0 cell").symbol(),
+                " ",
+                "row {y}: fully off-screen area must not paint at column 0"
+            );
+        }
+    }
+
+    #[test]
+    fn partially_off_screen_top_clips_vertical_bar() {
+        let area = LayoutRect {
+            x: 0,
+            y: -4,
+            width: 80,
+            height: 10,
+        };
+        let ctx = ComponentContext::new(true);
+        let mut sv = ScrollViewComponent::new(WidthRecorder { last_width: 0 });
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_height = 100;
+        let rect = Rect::new(0, 0, 80, 24);
+        let buffer = ratatui::buffer::Buffer::empty(rect);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+        let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        sv.render(&mut backend, area, &ctx, &mut registry);
+        let glyphs = ["║", "█", "▲", "▼"];
+        assert!(
+            (0..6).any(|y| {
+                let s = backend.buffer.cell((79, y)).expect("bar cell").symbol();
+                glyphs.contains(&s)
+            }),
+            "visible slice of the bar is painted"
+        );
+        for y in 6..24 {
+            assert!(
+                !glyphs.contains(&backend.buffer.cell((79, y)).expect("cell").symbol()),
+                "row {y}: bar must stop at the window's visible bottom edge"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_scrollbar_scrubs_wide_glyph_lead() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = term_wm_core::components::ComponentContext::new(true);
+        let mut sv = ScrollViewComponent::new(WideGlyphWriter);
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_width = 80;
+        sv.scroll_state.borrow_mut().content_height = 100;
+        let rect = crate::helpers::layout_rect_to_clipped_rect(area);
+        let buffer = ratatui::buffer::Buffer::empty(rect);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+        let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        sv.render(&mut backend, area, &ctx, &mut registry);
+
+        let lead = backend.buffer.cell((78, 2)).expect("lead cell");
+        assert_eq!(lead.symbol(), " ", "wide lead must be scrubbed to a space");
+        let bar = backend.buffer.cell((79, 2)).expect("scrollbar cell");
+        assert_ne!(bar.symbol(), "漢", "scrollbar cell keeps its own glyph");
+        assert!(
+            ["║", "█", "▲", "▼"].contains(&bar.symbol()),
+            "expected scrollbar glyph, got {:?}",
+            bar.symbol()
+        );
+
+        let mut out: Vec<u8> = Vec::new();
+        term_wm_render::render_frame(
+            &mut out,
+            &term_wm_render::BufferGrid(&backend.buffer),
+            10,
+            80,
+            false,
+            &mut term_wm_render::FrameCache::new(),
+            term_wm_render::WrapPolicy::Lazy,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            !text.contains("漢"),
+            "serializer must not emit the wide glyph"
+        );
+        assert!(
+            text.contains('║') || text.contains('█'),
+            "serializer must emit the scrollbar glyph"
+        );
+    }
+
+    #[test]
+    fn overlay_both_bars_leave_corner_unclaimed() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = term_wm_core::components::ComponentContext::new(true);
+        let mut sv = ScrollViewComponent::new(WidthRecorder { last_width: 0 });
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_width = 200;
+        sv.scroll_state.borrow_mut().content_height = 100;
+        let rect = crate::helpers::layout_rect_to_clipped_rect(area);
+        let buffer = ratatui::buffer::Buffer::empty(rect);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+        let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        sv.render(&mut backend, area, &ctx, &mut registry);
+
+        let corner = backend.buffer.cell((79, 9)).expect("corner cell");
+        assert_eq!(corner.symbol(), " ", "corner stays child content");
+        let vbar = backend.buffer.cell((79, 8)).expect("vertical bar cell");
+        assert!(
+            ["║", "█", "▲", "▼"].contains(&vbar.symbol()),
+            "vertical bar present above corner, got {:?}",
+            vbar.symbol()
+        );
+        let hbar = backend.buffer.cell((78, 9)).expect("horizontal bar cell");
+        assert!(
+            ["═", "▄", "◄", "►"].contains(&hbar.symbol()),
+            "horizontal bar present left of corner, got {:?}",
+            hbar.symbol()
+        );
+    }
+
+    #[test]
+    fn overlay_scrollbar_click_drags_and_fits_content_forwards() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = ComponentContext::new(true).with_screen_area(area);
+        let press = |column: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Press(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        // Overflow: last-column press drives the scrollbar drag.
+        let mut sv = ScrollViewComponent::new(EventRecorder {
+            received_scroll: false,
+        });
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_width = 80;
+        sv.scroll_state.borrow_mut().content_height = 100;
+        sv.scroll_state.borrow_mut().last_needs_vertical = true;
+        let res = sv.handle_events(&press(79, 5), &ctx);
+        assert!(!res.is_ignored(), "overlay press must be consumed");
+        let drag = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 79,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        });
+        let res = sv.handle_events(&drag, &ctx);
+        assert!(!res.is_ignored(), "overlay drag must be consumed");
+        assert!(
+            sv.scroll_state.borrow().offset_y > 0,
+            "drag to bottom cell moves the offset"
+        );
+
+        // Content fits: the same press forwards to the child.
+        let mut sv = ScrollViewComponent::new(EventRecorder {
+            received_scroll: false,
+        });
+        sv.set_reserve_scrollbar_space(false);
+        sv.scroll_state.borrow_mut().content_width = 80;
+        sv.scroll_state.borrow_mut().content_height = 10;
+        let res = sv.handle_events(&press(79, 5), &ctx);
+        assert!(res.is_ignored(), "fitting content forwards the press");
+        assert_eq!(sv.scroll_state.borrow().pending_offset_y, None);
+    }
+
+    struct HitboxRecorder {
+        last_width: u16,
+    }
+    impl Component<TermWmAction> for HitboxRecorder {
+        fn render(
+            &mut self,
+            _backend: &mut dyn term_wm_render::RenderBackend,
+            area: LayoutRect,
+            _ctx: &ComponentContext,
+            registry: &mut term_wm_core::hitbox_registry::HitboxRegistry,
+        ) {
+            self.last_width = area.width;
+            registry.register(
+                term_wm_core::hitbox_registry::HitboxId::new(),
+                term_wm_core::hitbox_registry::ComponentOwner::Test,
+                LayoutRect {
+                    x: area.x,
+                    y: area.y,
+                    width: area.width,
+                    height: 1,
+                },
+            );
+        }
+        fn handle_events(
+            &mut self,
+            _event: &Event,
+            _ctx: &ComponentContext,
+        ) -> EventResult<TermWmAction> {
+            EventResult::Ignored
+        }
+    }
+
+    #[test]
+    fn retry_pass_rolls_back_stale_hitboxes() {
+        use term_wm_layout_engine::{CoordSpace, MousePosition};
+        let pos = |column: i16| MousePosition {
+            column,
+            row: 0,
+            space: CoordSpace::Screen,
+        };
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 10,
+        };
+        let ctx = ComponentContext::new(true).with_screen_area(area);
+        let mut sv = ScrollViewComponent::new(HitboxRecorder { last_width: 0 });
+        // Reserved (default): pass 0 renders at width 80, overflow
+        // flips needs_vertical, pass 1 re-renders at width 79.
+        sv.scroll_state.borrow_mut().content_width = 80;
+        sv.scroll_state.borrow_mut().content_height = 100;
+        let rect = crate::helpers::layout_rect_to_clipped_rect(area);
+        let buffer = ratatui::buffer::Buffer::empty(rect);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+        let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        sv.render(&mut backend, area, &ctx, &mut registry);
+
+        assert_eq!(sv.content.borrow().last_width, 79);
+        assert_eq!(registry.len(), 1, "pass-0 hitbox must be rolled back");
+        assert!(
+            registry.hit_test(pos(78)).is_some(),
+            "final pass hitbox covers its last column"
+        );
+        assert!(
+            registry.hit_test(pos(79)).is_none(),
+            "discarded pass-0 hitbox must not survive at column 79"
+        );
+    }
+
+    #[test]
+    fn zero_area_render_paints_nothing() {
+        let ctx = ComponentContext::new(true);
+        for area in [
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10,
+            },
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 0,
+            },
+        ] {
+            let mut sv = ScrollViewComponent::new(WidthRecorder { last_width: 0 });
+            sv.set_reserve_scrollbar_space(false);
+            sv.scroll_state.borrow_mut().content_width = 200;
+            sv.scroll_state.borrow_mut().content_height = 100;
+            let rect = crate::helpers::layout_rect_to_clipped_rect(area);
+            let buffer = ratatui::buffer::Buffer::empty(rect);
+            let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, rect);
+            let mut registry = term_wm_core::hitbox_registry::HitboxRegistry::new();
+            sv.render(&mut backend, area, &ctx, &mut registry);
+            assert_eq!(sv.content.borrow().last_width, 0);
+            assert_eq!(registry.len(), 0);
+        }
     }
 
     #[test]
