@@ -755,6 +755,9 @@ impl<C: Component<TermWmAction> + 'static> TermWmApp<C> {
 
         let mut sv = ScrollViewComponent::new(pane);
         sv.set_keyboard_mode(ScrollKeyMode::PaginationOnly);
+        // Overlay the WM scrollbar on the last column instead of
+        // reserving a lane: focus flips must not resize the PTY.
+        sv.set_reserve_scrollbar_space(false);
         let key = if mapped {
             self.wm
                 .open_window(AppRootComponent::Core(CoreWmComponent::Terminal(sv)))

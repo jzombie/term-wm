@@ -58,6 +58,16 @@ pub enum ComponentOwner {
 /// stack-allocated in the common case.
 const CLIP_STACK_INLINE_CAPACITY: usize = 8;
 
+/// Opaque snapshot from [`HitboxRegistry::checkpoint`], consumed by
+/// [`HitboxRegistry::rollback`].
+#[derive(Debug, Clone, Copy)]
+pub struct HitboxCheckpoint {
+    entries: usize,
+    overlay_entries: usize,
+    clip_depth: usize,
+    active_owner: Option<ComponentOwner>,
+}
+
 /// A single entry in the hitbox registry.
 #[derive(Debug, Clone, Copy)]
 pub struct HitboxEntry {
@@ -121,6 +131,31 @@ impl HitboxRegistry {
         self.entries.clear();
         self.overlay_entries.clear();
         self.clip_stack.clear();
+    }
+
+    /// Snapshot the current entry/clip depths so a discarded render
+    /// pass can be rolled back with [`Self::rollback`]. Entries are
+    /// append-only between checkpoint and rollback, so truncation
+    /// restores the exact prior state.
+    pub fn checkpoint(&self) -> HitboxCheckpoint {
+        HitboxCheckpoint {
+            entries: self.entries.len(),
+            overlay_entries: self.overlay_entries.len(),
+            clip_depth: self.clip_stack.len(),
+            active_owner: self.active_owner,
+        }
+    }
+
+    /// Truncate back to a [`Self::checkpoint`] snapshot, discarding
+    /// every entry registered since it was taken.
+    pub fn rollback(&mut self, checkpoint: HitboxCheckpoint) {
+        self.entries
+            .truncate(checkpoint.entries.min(self.entries.len()));
+        self.overlay_entries
+            .truncate(checkpoint.overlay_entries.min(self.overlay_entries.len()));
+        self.clip_stack
+            .truncate(checkpoint.clip_depth.min(self.clip_stack.len()));
+        self.active_owner = checkpoint.active_owner;
     }
 
     /// Register a clickable area with an explicit owner.
@@ -769,6 +804,37 @@ mod tests {
             results[1].1,
             ComponentOwner::Window(slotmap::DefaultKey::default())
         );
+    }
+
+    #[test]
+    fn checkpoint_rollback_discards_entries_since_snapshot() {
+        let mut reg = HitboxRegistry::new();
+        reg.register(
+            HitboxId::new(),
+            ComponentOwner::Test,
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+        );
+        let checkpoint = reg.checkpoint();
+        reg.register(
+            HitboxId::new(),
+            ComponentOwner::Test,
+            LayoutRect {
+                x: 20,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+        );
+        assert_eq!(reg.len(), 2);
+        reg.rollback(checkpoint);
+        assert_eq!(reg.len(), 1);
+        assert!(reg.hit_test(screen_pos(5, 5)).is_some());
+        assert!(reg.hit_test(screen_pos(25, 5)).is_none());
     }
 
     #[test]

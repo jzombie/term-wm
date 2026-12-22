@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [0.10.26-alpha] - 2026-12-22
+
+### Fixed
+
+- On Windows, mouse movement no longer corrupts the display or overlaps rows anywhere, and full-screen editors and other full-width programs no longer sit one column inset from the edge compared with other editors.
+
 ## [0.10.25-alpha] - 2026-12-21
 
 ### Fixed

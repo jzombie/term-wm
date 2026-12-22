@@ -1,32 +1,24 @@
 #![doc = include_str!("../README.md")]
 
-use std::io::{self, Stdout, Write};
+use std::io::{self, Stdout};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use crossterm::{
-    cursor,
-    event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    },
-    execute,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    terminal,
 };
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
-    widgets::Paragraph,
+    widgets::{Paragraph, Widget},
 };
 
 const GLYPHS: [&str; 10] = [".", ",", ":", "-", ";", "+", "*", "x", "#", "@"];
 
-// DECAWM off/on, re-asserted per frame: eager last-column wrap on Windows
-// console/ConPTY would corrupt full-width rows.
-const DECAWM_OFF: &[u8] = b"\x1b[?7l";
-const DECAWM_ON: &[u8] = b"\x1b[?7h";
+use term_wm_crossterm_adapter::{TerminalSession, TerminalSessionOptions};
+use term_wm_render::{BufferGrid, FrameCache, WrapPolicy};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -89,22 +81,23 @@ fn main() -> io::Result<()> {
     let config = BenchConfig::try_from(&args)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
-    terminal::enable_raw_mode()?;
-    let mut guard = BenchTerminalGuard { armed: true };
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    stdout.write_all(DECAWM_OFF)?;
-    stdout.flush()?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.hide_cursor()?;
+    // Shared lifecycle with headed/headless: raw mode, alternate
+    // screen, mouse capture, DECAWM off, hidden cursor; exit restores
+    // in canonical order before the report prints. A panic or early
+    // return drops the session, which exits best-effort.
+    let mut session = TerminalSession::new(
+        io::stdout(),
+        TerminalSessionOptions {
+            manage_raw_mode: true,
+            enable_mouse_capture: true,
+            disable_mouse_capture_on_exit: true,
+            enable_bracketed_paste: false,
+        },
+    );
+    session.enter()?;
 
-    let bench_result = run_benchmark(&mut terminal, &config);
-    // Sync ratatui's cursor tracking and drop the Terminal here so its Drop
-    // cannot append a cursor-show sequence after the report printed below.
-    let _ = terminal.show_cursor();
-    drop(terminal);
-    guard.restore();
+    let bench_result = run_benchmark(session.writer_mut(), &config);
+    let _ = session.exit();
 
     let stats = bench_result?;
     println!("{}", stats.final_report(&config));
@@ -112,48 +105,39 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-/// Restores the host terminal on drop (or explicit `restore()`), so an early
-/// `?` or panic cannot strand raw mode, the alternate screen, or DECAWM off.
-struct BenchTerminalGuard {
-    armed: bool,
-}
-
-impl BenchTerminalGuard {
-    fn restore(&mut self) {
-        if !self.armed {
-            return;
-        }
-        self.armed = false;
-        let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableMouseCapture);
-        let _ = crossterm::queue!(stdout, LeaveAlternateScreen, cursor::Show);
-        let _ = stdout.write_all(DECAWM_ON);
-        let _ = stdout.flush();
-        let _ = terminal::disable_raw_mode();
-    }
-}
-
-impl Drop for BenchTerminalGuard {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
-type BenchTerminal = Terminal<CrosstermBackend<Stdout>>;
-
-fn run_benchmark(terminal: &mut BenchTerminal, config: &BenchConfig) -> io::Result<BenchStats> {
+fn run_benchmark(stdout: &mut Stdout, config: &BenchConfig) -> io::Result<BenchStats> {
     let mut stats = BenchStats::new();
     let mut noise = NoiseField::seeded_from_clock();
     let mut tick: u64 = 0;
     let mut exit_reason = ExitReason::Completed;
+    // Composition happens in a plain ratatui Buffer, allocated once
+    // and reused every frame; serialization goes through the shared
+    // emitter in term-wm-render, so the bench path exercises the same
+    // last-column state machine as headed/headless.
+    let mut cache = FrameCache::new();
+    let mut buffer = Buffer::empty(Rect::default());
 
     loop {
         let frame_start = Instant::now();
-        let mut cells_drawn: u64 = 0;
-        terminal.backend_mut().write_all(DECAWM_OFF)?;
-        terminal.draw(|frame| {
-            cells_drawn = draw_frame(frame, tick, &stats, &mut noise, config);
-        })?;
+        let (cols, rows) = terminal::size()?;
+        // Layout at the usable width so cells_drawn counts only
+        // painted columns; the serializer still gets physical cols.
+        let area = Rect::new(0, 0, WrapPolicy::production().usable_cols(cols), rows);
+        let resized = buffer.area != area;
+        if resized {
+            buffer.resize(area);
+        }
+        buffer.reset();
+        let cells_drawn = draw_frame(&mut buffer, area, tick, &stats, &mut noise, config);
+        term_wm_render::render_frame(
+            stdout,
+            &BufferGrid(&buffer),
+            area.height,
+            cols,
+            resized,
+            &mut cache,
+            WrapPolicy::production(),
+        )?;
         let draw_time = frame_start.elapsed();
         stats.record_frame(cells_drawn, draw_time);
 
@@ -175,13 +159,13 @@ fn run_benchmark(terminal: &mut BenchTerminal, config: &BenchConfig) -> io::Resu
 }
 
 fn draw_frame(
-    frame: &mut Frame,
+    buffer: &mut Buffer,
+    area: Rect,
     tick: u64,
     stats: &BenchStats,
     noise: &mut NoiseField,
     config: &BenchConfig,
 ) -> u64 {
-    let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return 0;
     }
@@ -189,20 +173,15 @@ fn draw_frame(
     let overlay_lines = build_overlay_lines(stats, config);
     let overlay_info = OverlayState::new(area, &overlay_lines);
 
-    {
-        let buffer = frame.buffer_mut();
-        noise.fill(buffer, area, tick);
-        if let Some(overlay_area) = overlay_info.area {
-            fill_rect(buffer, overlay_area, Style::default().bg(Color::Black));
-        }
+    noise.fill(buffer, area, tick);
+    if let Some(overlay_area) = overlay_info.area {
+        fill_rect(buffer, overlay_area, Style::default().bg(Color::Black));
     }
 
     if let Some(overlay_area) = overlay_info.area {
-        frame.render_widget(
-            Paragraph::new(overlay_lines.join("\n"))
-                .style(Style::default().fg(Color::White).bg(Color::Black)),
-            overlay_area,
-        );
+        Paragraph::new(overlay_lines.join("\n"))
+            .style(Style::default().fg(Color::White).bg(Color::Black))
+            .render(overlay_area, buffer);
     }
 
     area.width as u64 * area.height as u64
