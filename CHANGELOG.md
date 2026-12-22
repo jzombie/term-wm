@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- term-wm now starts on accounts whose username contains spaces, dots, or non-ASCII characters, instead of failing at startup with "Gateway exited during startup".
+
 ## [0.10.24-alpha] - 2026-12-21
 
 ### Fixed
