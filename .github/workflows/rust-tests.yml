@@ -67,7 +67,7 @@ jobs:
 
       # Added caching step to speed up dependency builds.
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -92,7 +92,7 @@ jobs:
       # red run comes with its own evidence.
       - name: Upload test logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-logs-${{ matrix.os }}-${{ matrix.features }}
           path: ${{ runner.temp }}/term-wm-test-logs/
@@ -104,7 +104,7 @@ jobs:
       # the seed can be committed and the case replayed deterministically.
       - name: Upload proptest regressions on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: proptest-regressions-${{ matrix.os }}-${{ matrix.features }}
           path: "**/proptest-regressions/"
@@ -173,7 +173,7 @@ jobs:
           echo "hash=$HASH" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/

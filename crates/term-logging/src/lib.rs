@@ -60,7 +60,7 @@ pub use shared::{
 
 // Daemon re-exports — gated
 #[cfg(feature = "daemon")]
-pub use daemon::{DaemonSink, daemon_sink, init_daemon_logging, install_daemon_panic_hook};
+pub use daemon::{DaemonSink, daemon_sink, flush, init_daemon_logging, install_daemon_panic_hook};
 
 // UI re-exports — gated
 #[cfg(feature = "ui")]

@@ -483,9 +483,37 @@ pub fn bootstrap_daemon() {
 /// terminal, and serve until `ShutdownGateway`. `selfcheck_marker` is a
 /// test-only path written with the platform's detachment proof once bound.
 pub fn run_daemon(selfcheck_marker: Option<std::path::PathBuf>) -> io::Result<()> {
-    bootstrap_daemon();
+    run_daemon_with_options(None, selfcheck_marker)
+}
 
-    let gateway = term_session_muxio_service_definitions::gateway_channel_name();
+/// Run the gateway daemon, optionally pinned to an explicit endpoint.
+///
+/// Bootstraps daemon logging first, then logs any startup failure
+/// through that sink before propagating it (detached stdio is discarded).
+pub fn run_daemon_with_options(
+    pinned_gateway: Option<&str>,
+    selfcheck_marker: Option<std::path::PathBuf>,
+) -> io::Result<()> {
+    bootstrap_daemon();
+    match run_daemon_inner(pinned_gateway, selfcheck_marker) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::error!("daemon failed to start: {e}");
+            term_logging::flush();
+            Err(e)
+        }
+    }
+}
+
+fn run_daemon_inner(
+    pinned_gateway: Option<&str>,
+    selfcheck_marker: Option<std::path::PathBuf>,
+) -> io::Result<()> {
+    let gateway = match pinned_gateway {
+        Some(pinned) => term_session_muxio_service_definitions::ChannelName::parse_gateway(pinned)
+            .map_err(|e| io::Error::other(format!("invalid --gateway '{pinned}': {e}")))?,
+        None => auto_spawn::resolve_gateway(),
+    };
 
     // Test-only: as soon as the gateway socket is reachable, write the
     // platform's detachment proof to the marker, then exit the probe thread.
@@ -508,9 +536,9 @@ pub fn run_daemon(selfcheck_marker: Option<std::path::PathBuf>) -> io::Result<()
 
     let rt =
         tokio::runtime::Runtime::new().map_err(|e| io::Error::other(format!("runtime: {e}")))?;
-    rt.block_on(term_session_server::run_gateway(gateway.clone()))
-        .map_err(|e| io::Error::other(format!("gateway error: {e}")))?;
-    Ok(())
+    rt.block_on(term_session_server::run_gateway(gateway))
+        .map(|_| ())
+        .map_err(|e| io::Error::other(format!("{e}")))
 }
 
 /// Rename the running process so process managers can distinguish the gateway

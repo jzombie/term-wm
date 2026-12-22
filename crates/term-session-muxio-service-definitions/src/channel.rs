@@ -223,7 +223,8 @@ pub fn probe_endpoint_outcome(channel: &ChannelName) -> Result<ProbeOutcome, std
 ///      (alphanumeric/hyphen/underscore, same charset as
 ///      [`ChannelName::parse_gateway`]; invalid or empty values are rejected
 ///      and fall back to the default), else [`GATEWAY_NAMESPACE`];
-///    - `<user>` is the current OS user.
+///    - `<user>` is the current OS user, folded onto a bounded segment
+///      charset (valid names up to 49 bytes pass through unchanged).
 ///
 /// The path deliberately contains NO application-profile component: the
 /// environment (`TERM_WM_ENV`, `--env`) scopes project tasks only, so
@@ -244,14 +245,60 @@ pub fn gateway_channel_name() -> ChannelName {
             name: "gateway".to_string(),
         });
     }
+    // Keep the namespace/name split identical to `parse_gateway`'s.
     ChannelName {
-        namespace: resolve_gateway_namespace(),
+        namespace: format!(
+            "{}/{}",
+            resolve_gateway_namespace(),
+            sanitize_gateway_user(&current_os_user())
+        ),
         name: format!(
-            "{}/gateway{}",
-            current_os_user(),
+            "gateway{}",
             term_wm_config::build_identity::default_generation_suffix()
         ),
     }
+}
+
+/// Byte cap on the folded username prefix, leaving `sun_path` headroom.
+const MAX_SANITIZED_USER_PREFIX: usize = 32;
+
+/// Longest user segment produced by [`sanitize_gateway_user`]: the capped
+/// prefix plus `-` and a 16-hex-digit digest.
+const MAX_GATEWAY_USER_SEGMENT: usize = MAX_SANITIZED_USER_PREFIX + 1 + 16;
+
+/// Fold an OS username onto a bounded gateway segment (`[A-Za-z0-9_-]+`).
+/// Empty/whitespace inputs return `"user"`; valid segments up to
+/// [`MAX_GATEWAY_USER_SEGMENT`] bytes pass through unchanged; all other
+/// inputs fold to an ASCII prefix capped at [`MAX_SANITIZED_USER_PREFIX`]
+/// bytes plus a 64-bit FNV-1a hex digest of `raw`.
+fn sanitize_gateway_user(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return "user".to_string();
+    }
+    if is_valid_segment(raw) && raw.len() <= MAX_GATEWAY_USER_SEGMENT {
+        return raw.to_string();
+    }
+    let mut cleaned = String::with_capacity(MAX_SANITIZED_USER_PREFIX);
+    for c in raw.chars() {
+        let mapped = if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            c
+        } else {
+            '-'
+        };
+        if mapped == '-' && (cleaned.is_empty() || cleaned.ends_with('-')) {
+            continue;
+        }
+        cleaned.push(mapped);
+        if cleaned.len() == MAX_SANITIZED_USER_PREFIX {
+            break;
+        }
+    }
+    let prefix = cleaned.trim_end_matches('-');
+    let prefix = if prefix.is_empty() { "user" } else { prefix };
+    format!(
+        "{prefix}-{:016x}",
+        term_wm_config::build_identity::fnv1a64(raw.as_bytes())
+    )
 }
 
 /// Resolve the gateway namespace root: `TERM_WM_NAMESPACE` when set to a
@@ -336,6 +383,61 @@ mod tests {
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Snapshot of the env vars and override cell gateway resolution
+    /// reads, restored on drop (including on panic). Owns the
+    /// `env_lock` guard, which is released only after restoration:
+    /// `Drop::drop` runs before any field is dropped.
+    struct GatewayEnvSnapshot {
+        user: Option<std::ffi::OsString>,
+        username: Option<std::ffi::OsString>,
+        logname: Option<std::ffi::OsString>,
+        namespace: Option<std::ffi::OsString>,
+        environment: Option<std::ffi::OsString>,
+        gateway_override: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl GatewayEnvSnapshot {
+        fn acquire() -> Self {
+            let lock = env_lock();
+            Self {
+                user: std::env::var_os("USER"),
+                username: std::env::var_os("USERNAME"),
+                logname: std::env::var_os("LOGNAME"),
+                namespace: std::env::var_os(NAMESPACE_ENV_VAR),
+                environment: std::env::var_os(term_wm_config::env::ENVIRONMENT_ENV_VAR),
+                gateway_override: term_wm_config::env::gateway_override(),
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for GatewayEnvSnapshot {
+        fn drop(&mut self) {
+            // SAFETY: `self._lock` serializes every test in this module
+            // that reads or writes these keys (all such access in this
+            // crate is in this module) and stays held until after this
+            // body. Threads outside those tests could still be reading
+            // unrelated env vars concurrently, as with any `set_var` use.
+            unsafe {
+                let pairs = [
+                    ("USER", &self.user),
+                    ("USERNAME", &self.username),
+                    ("LOGNAME", &self.logname),
+                    (NAMESPACE_ENV_VAR, &self.namespace),
+                    (term_wm_config::env::ENVIRONMENT_ENV_VAR, &self.environment),
+                ];
+                for (key, value) in pairs {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            term_wm_config::env::set_gateway_override(self.gateway_override.as_deref());
+        }
+    }
+
     #[test]
     fn channel_name_parses_name_and_namespace() {
         let single = ChannelName::parse("main").unwrap();
@@ -398,55 +500,41 @@ mod tests {
 
     #[test]
     fn gateway_override_env_wins() {
-        let _guard = env_lock();
-        // The process-local override must be honoured when present (runtime injection),
-        // even when TERM_WM_ENV is also set.
+        let _env = GatewayEnvSnapshot::acquire();
+        // SAFETY: `_env` owns the lock serializing this module's env-mutating
+        // tests. See `GatewayEnvSnapshot` for the exact scope of that claim.
         unsafe {
             term_wm_config::env::set_gateway_override(Some("test/iso-gateway"));
             std::env::set_var(term_wm_config::env::ENVIRONMENT_ENV_VAR, "prod");
         }
         let gw = gateway_channel_name();
         assert_eq!(gw.to_string(), "test/iso-gateway");
-        unsafe {
-            term_wm_config::env::set_gateway_override(None);
-            std::env::remove_var(term_wm_config::env::ENVIRONMENT_ENV_VAR);
-        }
     }
 
     #[test]
     fn gateway_override_env_round_trips_multi_segment_paths() {
-        let _guard = env_lock();
-        // Full endpoint paths (the shape pinned daemon spawns pass) must
-        // resolve byte-exact instead of collapsing to a shorter name.
+        let _env = GatewayEnvSnapshot::acquire();
         let raw = "term-wm-dev-1a2b3c4d/test/tester/gateway";
         term_wm_config::env::set_gateway_override(Some(raw));
         assert_eq!(gateway_channel_name().to_string(), raw);
-        term_wm_config::env::set_gateway_override(None);
     }
 
     #[test]
     fn gateway_default_is_deterministic_and_user_scoped() {
-        let _guard = env_lock();
-        // No overrides -> must be {namespace}/<user>/gateway, stable across
-        // calls and never a bare shared literal. Both override variables are
-        // cleared so the assertion holds regardless of ambient toolchain
-        // injection (the committed .cargo/config.toml sets a namespace).
+        let _env = GatewayEnvSnapshot::acquire();
+        // SAFETY: `_env` owns the lock serializing this module's env-mutating
+        // tests. See `GatewayEnvSnapshot` for the exact scope of that claim.
         unsafe {
             term_wm_config::env::set_gateway_override(None);
             std::env::remove_var(NAMESPACE_ENV_VAR);
-        }
-        // `current_os_user()` reads $USER on Unix and %USERNAME% on Windows;
-        // set both so the assertion is platform-independent.
-        unsafe {
+            // `current_os_user()` reads $USER on Unix, %USERNAME% on Windows.
             std::env::set_var("USER", "tester");
             std::env::set_var("USERNAME", "tester");
         }
         let a = gateway_channel_name();
         let b = gateway_channel_name();
         assert_eq!(a, b);
-        assert_eq!(a.namespace, GATEWAY_NAMESPACE);
-        // Default names carry the baked generation suffix: each binary
-        // generation owns its own endpoint.
+        assert_eq!(a.namespace, format!("{GATEWAY_NAMESPACE}/tester"));
         assert_eq!(
             a.to_string(),
             format!(
@@ -454,27 +542,23 @@ mod tests {
                 term_wm_config::build_identity::default_generation_suffix()
             )
         );
-        // <user>/gateway-<hash8>  (2 segments; no environment component by design)
-        let parts: Vec<&str> = a.name.split('/').collect();
-        assert_eq!(parts.len(), 2, "got {}", a.name);
-        assert_eq!(parts[0], "tester");
         assert!(
-            parts[1].starts_with("gateway-"),
-            "expected generation-suffixed gateway, got {}",
+            a.name.starts_with("gateway-"),
+            "expected generation-suffixed gateway name, got {}",
             a.name
         );
-        unsafe {
-            std::env::remove_var("USER");
-            std::env::remove_var("USERNAME");
-        }
+        assert_eq!(
+            ChannelName::parse_gateway(&a.to_string()).expect("default must parse"),
+            a,
+            "default endpoint must survive the pinned-daemon parse unchanged"
+        );
     }
 
     #[test]
     fn gateway_namespace_override_preserves_user_segment() {
-        let _guard = env_lock();
-        // The toolchain-injected namespace override must only replace the
-        // root: the OS-level <user> segment stays derived at runtime so two
-        // developers on one machine can never share a dev socket.
+        let _env = GatewayEnvSnapshot::acquire();
+        // SAFETY: `_env` owns the lock serializing this module's env-mutating
+        // tests. See `GatewayEnvSnapshot` for the exact scope of that claim.
         unsafe {
             term_wm_config::env::set_gateway_override(None);
             std::env::set_var(NAMESPACE_ENV_VAR, "term-wm-dev");
@@ -482,7 +566,7 @@ mod tests {
             std::env::set_var("USERNAME", "tester");
         }
         let gw = gateway_channel_name();
-        assert_eq!(gw.namespace, "term-wm-dev");
+        assert_eq!(gw.namespace, "term-wm-dev/tester");
         assert_eq!(
             gw.to_string(),
             format!(
@@ -490,38 +574,152 @@ mod tests {
                 term_wm_config::build_identity::default_generation_suffix()
             )
         );
-        unsafe {
-            std::env::remove_var(NAMESPACE_ENV_VAR);
-            std::env::remove_var("USER");
-            std::env::remove_var("USERNAME");
-        }
     }
 
     #[test]
     fn gateway_namespace_override_rejects_invalid_segments() {
-        let _guard = env_lock();
-        // Path-traversal or malformed namespaces are rejected and fall back
-        // to the static default: env values can never reshape the path
-        // beyond swapping the root segment.
+        let _env = GatewayEnvSnapshot::acquire();
         for bogus in ["../evil", "has.dot", "has/slash", "", "   "] {
+            // SAFETY: `_env` owns the lock serializing this module's
+            // env-mutating tests. See `GatewayEnvSnapshot` for scope.
             unsafe {
                 term_wm_config::env::set_gateway_override(None);
                 std::env::set_var(NAMESPACE_ENV_VAR, bogus);
             }
             let gw = gateway_channel_name();
             assert_eq!(
-                gw.namespace, GATEWAY_NAMESPACE,
-                "bogus={bogus:?} must fall back to the default namespace"
+                gw.namespace.split('/').next(),
+                Some(GATEWAY_NAMESPACE),
+                "bogus={bogus:?} must fall back to the default namespace root"
             );
         }
-        unsafe {
-            std::env::remove_var(NAMESPACE_ENV_VAR);
+    }
+
+    #[test]
+    fn sanitize_gateway_user_passes_valid_names_through() {
+        assert_eq!(sanitize_gateway_user("tester"), "tester");
+        assert_eq!(sanitize_gateway_user("john-smith_2"), "john-smith_2");
+    }
+
+    #[test]
+    fn sanitize_gateway_user_folds_invalid_names_onto_valid_segments() {
+        for raw in [
+            "John Smith",
+            "john.smith",
+            "o'brien",
+            "jérémy",
+            "a..b",
+            "张三",
+            "иван",
+            "...",
+            "  tester  ",
+        ] {
+            let cleaned = sanitize_gateway_user(raw);
+            assert!(
+                is_valid_segment(&cleaned),
+                "raw={raw:?} cleaned={cleaned:?} must be a valid segment"
+            );
+        }
+        assert!(sanitize_gateway_user("John Smith").starts_with("John-Smith-"));
+        assert_eq!(sanitize_gateway_user(""), "user");
+        assert_eq!(sanitize_gateway_user("   "), "user");
+        assert!(sanitize_gateway_user("...").starts_with("user-"));
+        assert_ne!(sanitize_gateway_user("..."), "user");
+    }
+
+    #[test]
+    fn sanitize_gateway_user_keeps_folded_names_distinct() {
+        assert_ne!(
+            sanitize_gateway_user("john.smith"),
+            sanitize_gateway_user("john smith")
+        );
+        assert_ne!(
+            sanitize_gateway_user("john.smith"),
+            sanitize_gateway_user("john-smith")
+        );
+        assert_ne!(sanitize_gateway_user("  tester  "), "tester");
+        assert_ne!(
+            sanitize_gateway_user("  tester  "),
+            sanitize_gateway_user("tester")
+        );
+        assert_ne!(
+            sanitize_gateway_user(" john.smith"),
+            sanitize_gateway_user("john.smith")
+        );
+        assert_ne!(sanitize_gateway_user("张三"), "user");
+        assert_ne!(sanitize_gateway_user("李四"), "user");
+        assert_ne!(sanitize_gateway_user("张三"), sanitize_gateway_user("李四"));
+        assert_ne!(sanitize_gateway_user("张三"), sanitize_gateway_user("田中"));
+    }
+
+    #[test]
+    fn sanitize_gateway_user_bounds_overlong_names() {
+        let long_a = format!("{}b", "a.".repeat(128));
+        let long_b = format!("{}c", "a.".repeat(128));
+        let cleaned_a = sanitize_gateway_user(&long_a);
+        let cleaned_b = sanitize_gateway_user(&long_b);
+        assert!(is_valid_segment(&cleaned_a));
+        assert!(
+            cleaned_a.len() <= MAX_GATEWAY_USER_SEGMENT,
+            "cleaned={cleaned_a:?} must stay within the segment bound"
+        );
+        assert_ne!(cleaned_a, cleaned_b);
+        // An overlong name made only of valid characters must not bypass
+        // the bound via passthrough.
+        let overlong_valid = "a".repeat(128);
+        let cleaned_valid = sanitize_gateway_user(&overlong_valid);
+        assert!(is_valid_segment(&cleaned_valid));
+        assert!(
+            cleaned_valid.len() <= MAX_GATEWAY_USER_SEGMENT,
+            "cleaned={cleaned_valid:?} must stay within the segment bound"
+        );
+        assert_ne!(cleaned_valid, overlong_valid);
+        // Exact passthrough cutoff: 49 valid bytes pass through, 50 do not.
+        let exact = "a".repeat(MAX_GATEWAY_USER_SEGMENT);
+        assert_eq!(sanitize_gateway_user(&exact), exact);
+        let plus_one = "a".repeat(MAX_GATEWAY_USER_SEGMENT + 1);
+        assert_ne!(sanitize_gateway_user(&plus_one), plus_one);
+        assert!(sanitize_gateway_user(&plus_one).len() <= MAX_GATEWAY_USER_SEGMENT);
+        // An overlong hyphen-only valid segment folds to `user-<digest>`.
+        let hyphens = "-".repeat(MAX_GATEWAY_USER_SEGMENT + 1);
+        assert!(sanitize_gateway_user(&hyphens).starts_with("user-"));
+        // Truncation landing on a folded separator must not leave `--`.
+        let boundary_sep = format!("{}.b", "a".repeat(MAX_SANITIZED_USER_PREFIX - 1));
+        assert!(!sanitize_gateway_user(&boundary_sep).contains("--"));
+    }
+
+    #[test]
+    fn gateway_default_round_trips_through_parse_gateway_for_invalid_os_users() {
+        let _env = GatewayEnvSnapshot::acquire();
+        for bogus in [
+            "John Smith",
+            "john.smith",
+            "o'brien",
+            "",
+            "张三",
+            "  padded  ",
+        ] {
+            // SAFETY: `_env` owns the lock serializing this module's
+            // env-mutating tests. See `GatewayEnvSnapshot` for scope.
+            unsafe {
+                term_wm_config::env::set_gateway_override(None);
+                std::env::remove_var(NAMESPACE_ENV_VAR);
+                std::env::remove_var("LOGNAME");
+                std::env::set_var("USER", bogus);
+                std::env::set_var("USERNAME", bogus);
+            }
+            let gw = gateway_channel_name();
+            let parsed = ChannelName::parse_gateway(&gw.to_string())
+                .unwrap_or_else(|e| panic!("bogus={bogus:?} gw={gw} must parse: {e}"));
+            assert_eq!(parsed, gw, "bogus={bogus:?} must round-trip unchanged");
         }
     }
 
     #[test]
     fn gateway_help_line_mentions_gateway() {
-        let _guard = env_lock();
+        let _env = GatewayEnvSnapshot::acquire();
+        // SAFETY: `_env` owns the lock serializing this module's env-mutating
+        // tests. See `GatewayEnvSnapshot` for the exact scope of that claim.
         unsafe {
             term_wm_config::env::set_gateway_override(None);
             std::env::remove_var(NAMESPACE_ENV_VAR);

@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [0.10.25-alpha] - 2026-12-21
+
+### Fixed
+
+- term-wm now starts on accounts whose username contains spaces, dots, or non-ASCII characters, instead of failing at startup with "Gateway exited during startup".
+- On Windows, frame content no longer wraps to the opposite side of the terminal when a row touches the last column.
+
+### Changed
+
+- Builds now fail instead of silently using a dependency version yanked by its publisher, and `pin-project-lite` was updated from 0.2.17 to 0.2.19 off its yanked release.
+
+## [0.10.24-alpha] - 2026-12-21
+
+### Fixed
+
+- Windows builds no longer require the Microsoft C++ Redistributable to run (#446).
+
+### Changed
+
+- Maintenance refresh of the automation engine, supporting libraries, and GitHub Actions with no visible behavior changes (#442, #443, #444).
+
 ## [0.10.23-alpha] - 2026-12-19
 
 ### Changed

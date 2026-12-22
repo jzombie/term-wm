@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use term_wm_config::env;
 
@@ -69,6 +69,58 @@ fn make_daemon_writer(
     ))
 }
 
+/// `MakeWriter` over a shared `Arc<Mutex<_>>`. The returned writer
+/// holds the mutex guard, so one log event holds the lock across all
+/// its writes, exactly as with a plain `Mutex` writer.
+#[derive(Clone)]
+struct SharedWriter<W>(Arc<Mutex<W>>);
+
+/// Writer holding the shared mutex guard for one log event.
+struct SharedGuardWriter<'a, W>(std::sync::MutexGuard<'a, W>);
+
+impl<W: std::io::Write> std::io::Write for SharedGuardWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+
+    fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        self.0.write_vectored(bufs)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0.write_all(buf)
+    }
+
+    fn write_fmt(&mut self, fmt: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+        self.0.write_fmt(fmt)
+    }
+}
+
+impl<'a, W> tracing_subscriber::fmt::MakeWriter<'a> for SharedWriter<W>
+where
+    W: std::io::Write + 'a,
+{
+    type Writer = SharedGuardWriter<'a, W>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedGuardWriter(self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// The live writer installed by [`init_daemon_logging`], shared between
+/// the tracing subscriber and [`flush`].
+enum InstalledDaemonWriter {
+    FileRotate(Arc<Mutex<file_rotate::FileRotate<file_rotate::suffix::AppendCount>>>),
+    File(Arc<Mutex<std::fs::File>>),
+    Stdout,
+}
+
+static INSTALLED_WRITER: OnceLock<InstalledDaemonWriter> = OnceLock::new();
+
 /// Install the daemon's tracing subscriber per [`daemon_sink`] and publish
 /// the resolved path into `LOG_FILE_PATH` for panic-time use.
 /// Synchronous `Mutex<FileRotate>` ensures flush on `process::exit`.
@@ -81,24 +133,62 @@ pub fn init_daemon_logging() {
     match sink {
         DaemonSink::File(path) => {
             if let Ok(writer) = make_daemon_writer(&path) {
-                let _ = tracing_subscriber::fmt()
+                let shared = Arc::new(Mutex::new(writer));
+                if tracing_subscriber::fmt()
                     .with_env_filter(filter)
-                    .with_writer(Mutex::new(writer))
+                    .with_writer(SharedWriter(Arc::clone(&shared)))
                     .with_ansi(false)
-                    .try_init();
+                    .try_init()
+                    .is_ok()
+                {
+                    let _ = INSTALLED_WRITER.set(InstalledDaemonWriter::FileRotate(shared));
+                }
                 return;
             }
             if let Ok(file) = open_log_file(&path) {
-                let _ = tracing_subscriber::fmt()
+                let shared = Arc::new(Mutex::new(file));
+                if tracing_subscriber::fmt()
                     .with_env_filter(filter)
-                    .with_writer(Mutex::new(file))
+                    .with_writer(SharedWriter(Arc::clone(&shared)))
                     .with_ansi(false)
-                    .try_init();
+                    .try_init()
+                    .is_ok()
+                {
+                    let _ = INSTALLED_WRITER.set(InstalledDaemonWriter::File(shared));
+                }
             }
         }
         DaemonSink::Stdout => {
-            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+            if tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .try_init()
+                .is_ok()
+            {
+                let _ = INSTALLED_WRITER.set(InstalledDaemonWriter::Stdout);
+            }
         }
+    }
+}
+
+/// Flush the active daemon log writer installed by [`init_daemon_logging`].
+/// Does nothing when no subscriber was installed. Best-effort.
+pub fn flush() {
+    use std::io::Write as _;
+    match INSTALLED_WRITER.get() {
+        Some(InstalledDaemonWriter::FileRotate(writer)) => {
+            if let Ok(mut guard) = writer.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Some(InstalledDaemonWriter::File(writer)) => {
+            if let Ok(mut guard) = writer.lock() {
+                let _ = guard.flush();
+            }
+        }
+        Some(InstalledDaemonWriter::Stdout) => {
+            let _ = std::io::stdout().flush();
+        }
+        None => {}
     }
 }
 
