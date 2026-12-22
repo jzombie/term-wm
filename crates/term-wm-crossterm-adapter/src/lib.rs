@@ -12,7 +12,9 @@
 pub mod terminal;
 pub mod translate;
 
-pub use terminal::{set_mouse_capture, set_mouse_capture_with};
+pub use terminal::{
+    TerminalSession, TerminalSessionOptions, set_mouse_capture, set_mouse_capture_with,
+};
 pub use translate::{
     translate_key_code, translate_key_modifiers, translate_mouse_event, try_translate_event,
     try_translate_key_event,

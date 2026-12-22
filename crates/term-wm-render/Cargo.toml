@@ -10,5 +10,14 @@ repository.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+ratatui = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
+
+[features]
+# BufferGrid adapter over ratatui::buffer::Buffer. Opt-in so the
+# default build of this crate stays ratatui-free.
+ratatui = ["dep:ratatui", "dep:unicode-width"]
+
 [lints]
 workspace = true

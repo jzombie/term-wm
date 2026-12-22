@@ -50,6 +50,46 @@ pub fn enable_autowrap<W: std::io::Write + ?Sized>(writer: &mut W) -> std::io::R
     writer.write_all(DECAWM_ON)
 }
 
+pub mod frame;
+
+#[cfg(feature = "ratatui")]
+pub use frame::BufferGrid;
+pub use frame::{FrameCache, FrameCell, FrameColor, FrameGrid, FrameStyle, render_frame};
+
+/// Host wrap policy shared by every renderer that writes frames to a
+/// real terminal (headed console, headless session client, bench), so
+/// last-column handling is defined in exactly one place. The two
+/// behaviors are mutually exclusive by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapPolicy {
+    /// Lazy-wrap hosts: rebuild the receiver's pending-wrap latch by
+    /// re-printing the boundary cell when the cursor sits at the margin.
+    Lazy,
+    /// Eager-wrap / classic-conhost hosts: after each write into the
+    /// terminal's final column, emit [`CURSOR_BACKWARD_1`] plus
+    /// [`DECAWM_OFF`] to clear the pending wrap conhost leaves behind
+    /// (its CUP handling does not clear it, displacing the next row's
+    /// first printable character to the last column), and clamp the
+    /// cursor via CUP without re-printing.
+    EagerClear,
+}
+
+impl WrapPolicy {
+    /// Policy for the compiled target OS: Windows hosts get the
+    /// eager-wrap treatment, all others lazy-wrap reconstruction.
+    pub const fn production() -> Self {
+        if cfg!(windows) {
+            Self::EagerClear
+        } else {
+            Self::Lazy
+        }
+    }
+}
+
+/// Cursor-backward-one (`CSI D`): a DEC resetting operation that
+/// clears pending wrap on hosts whose CUP handling leaves it set.
+pub const CURSOR_BACKWARD_1: &[u8] = b"\x1b[D";
+
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
 mod tests {

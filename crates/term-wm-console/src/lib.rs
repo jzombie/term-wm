@@ -9,7 +9,6 @@ pub mod widget_adapter;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as RatatuiRect;
 pub use term_wm_render::RenderBackend;
-
 /// Concrete Ratatui backend implementation.
 /// Owns the Buffer by value (satisfying 'static for Any downcasting).
 /// Swap-based rendering preserves buffer capacity without allocation.

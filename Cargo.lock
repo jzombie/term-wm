@@ -3706,6 +3706,7 @@ dependencies = [
  "crossterm",
  "indoc",
  "ratatui",
+ "term-wm-crossterm-adapter",
  "term-wm-render",
 ]
 
@@ -3976,6 +3977,7 @@ dependencies = [
  "insta",
  "portable-pty",
  "term-wm-events",
+ "term-wm-render",
 ]
 
 [[package]]
@@ -4019,6 +4021,10 @@ dependencies = [
 [[package]]
 name = "term-wm-render"
 version = "0.10.25-alpha"
+dependencies = [
+ "ratatui",
+ "unicode-width",
+]
 
 [[package]]
 name = "term-wm-sys-ui-components"

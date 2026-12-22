@@ -1,16 +1,8 @@
 use std::io::{self, Stdout, Write};
 
-use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste};
-use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::{execute, queue, terminal};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use crossterm::terminal;
 use ratatui::buffer::Buffer;
-
-#[cfg(test)]
 use ratatui::layout::Rect;
-#[cfg(test)]
-use ratatui::{TerminalOptions, Viewport};
 
 use crate::RatatuiBackend;
 use crate::RenderBackend;
@@ -19,37 +11,41 @@ use term_wm_core::io::RenderTarget;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-use term_wm_render::{disable_autowrap, enable_autowrap};
+use term_wm_crossterm_adapter::{TerminalSession, TerminalSessionOptions};
+use term_wm_render::{BufferGrid, FrameCache, WrapPolicy};
 
-/// Terminal render target backed by a crossterm/ratatui terminal.
+/// Terminal render target writing frames to a real terminal.
 ///
 /// Generic over the writer `W` (defaults to `Stdout`) so tests can inject
 /// a `CaptureWriter` and verify the ANSI sequences produced by `enter()`
 /// and `exit()`.
 ///
+/// Composition happens in an owned ratatui [`Buffer`]; serialization goes
+/// through the shared emitter in `term-wm-render`, so last-column
+/// handling matches the headless path byte for byte. `draw()` writes
+/// nothing before the emitter runs: when a frame is unchanged the
+/// emitter writes zero bytes and returns without flushing, and `draw()`
+/// leaves the writer untouched, so idle frames strand no bytes.
+///
 /// # Raw mode
 ///
-/// [`manage_raw_mode`](Self::manage_raw_mode) controls whether `enter()` /
-/// `exit()` call `crossterm::terminal::enable_raw_mode` / `disable_raw_mode`.
-/// Defaults to `true` for production.  Set to `false` in `new_capturing()` so
-/// tests can verify the ANSI byte stream without the test runner's OS state
-/// being mutated.
+/// The shared [`TerminalSession`] this target delegates lifecycle to
+/// manages whether `enter()` / `exit()` call
+/// `crossterm::terminal::enable_raw_mode` / `disable_raw_mode` (see
+/// `TerminalSessionOptions::manage_raw_mode`). Production defaults manage
+/// raw mode and bracketed paste; mouse-capture enable is owned by the
+/// event source, while mouse disable on exit is managed here. Tests use
+/// `new_capturing()` (raw mode unmanaged, hooks injectable on the
+/// session) so the ANSI byte stream can be verified without the test
+/// runner's OS state being mutated.
 pub struct ConsoleRenderTarget<W: Write = Stdout> {
-    terminal: Terminal<CrosstermBackend<W>>,
-    pub(crate) entered: bool,
-    pub manage_raw_mode: bool,
-    // Injectable so lifecycle tests never touch the process TTY or console.
-    enable_raw_mode: fn() -> io::Result<()>,
-    disable_raw_mode: fn() -> io::Result<()>,
-    disable_mouse_capture: fn(&mut CrosstermBackend<W>) -> io::Result<()>,
-}
-
-const MOUSE_DISABLE_DELAY: std::time::Duration = std::time::Duration::from_millis(8);
-
-fn disable_mouse_capture_default<W: Write>(backend: &mut CrosstermBackend<W>) -> io::Result<()> {
-    execute!(backend, DisableMouseCapture)?;
-    std::thread::sleep(MOUSE_DISABLE_DELAY);
-    Ok(())
+    session: TerminalSession<W>,
+    buffer: Buffer,
+    /// Fixed viewport for tests (`Some(80x24)` from `new_capturing`);
+    /// `None` resolves the live terminal size on every `draw()`.
+    fixed_area: Option<Rect>,
+    frame_cache: FrameCache,
+    pub wrap_policy: WrapPolicy,
 }
 
 impl ConsoleRenderTarget<Stdout> {
@@ -119,23 +115,22 @@ impl ConsoleRenderTarget<CaptureWriter> {
     /// size so the constructor works in CI where no terminal is attached.
     pub fn new_capturing() -> (Self, CaptureWriter) {
         let writer = CaptureWriter::new();
-        let backend = CrosstermBackend::new(writer.clone());
-        let terminal = Terminal::with_options(
-            backend,
-            TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
-            },
-        )
-        .expect("new_capturing");
-        let mut rt = Self {
-            terminal,
-            entered: false,
-            manage_raw_mode: true,
-            enable_raw_mode: terminal::enable_raw_mode,
-            disable_raw_mode: terminal::disable_raw_mode,
-            disable_mouse_capture: disable_mouse_capture_default,
+        let area = Rect::new(0, 0, 80, 24);
+        let rt = Self {
+            session: TerminalSession::new(
+                writer.clone(),
+                TerminalSessionOptions {
+                    manage_raw_mode: false,
+                    enable_mouse_capture: false,
+                    disable_mouse_capture_on_exit: false,
+                    enable_bracketed_paste: true,
+                },
+            ),
+            buffer: Buffer::empty(area),
+            fixed_area: Some(area),
+            wrap_policy: WrapPolicy::production(),
+            frame_cache: FrameCache::new(),
         };
-        rt.manage_raw_mode = false;
         (rt, writer)
     }
 }
@@ -143,122 +138,77 @@ impl ConsoleRenderTarget<CaptureWriter> {
 impl<W: Write> ConsoleRenderTarget<W> {
     /// Create a render target with an arbitrary writer backend.
     pub fn with_writer(writer: W) -> io::Result<Self> {
-        let backend = CrosstermBackend::new(writer);
-        let terminal = Terminal::new(backend)?;
         Ok(Self {
-            terminal,
-            entered: false,
-            manage_raw_mode: true,
-            enable_raw_mode: terminal::enable_raw_mode,
-            disable_raw_mode: terminal::disable_raw_mode,
-            disable_mouse_capture: disable_mouse_capture_default,
+            session: TerminalSession::new(
+                writer,
+                TerminalSessionOptions {
+                    manage_raw_mode: true,
+                    enable_mouse_capture: false,
+                    disable_mouse_capture_on_exit: true,
+                    enable_bracketed_paste: true,
+                },
+            ),
+            buffer: Buffer::empty(Rect::default()),
+            fixed_area: None,
+            wrap_policy: WrapPolicy::production(),
+            frame_cache: FrameCache::new(),
         })
     }
 }
 
 impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
     fn enter(&mut self) -> io::Result<()> {
-        if self.entered {
-            return Ok(());
-        }
-
-        // Raw mode first: no output state touched yet, so failure is leak-free.
-        if self.manage_raw_mode {
-            (self.enable_raw_mode)()?;
-        }
-
-        // Set entered before writes so exit() rolls back partial init on error.
-        self.entered = true;
-        let init = (|| -> io::Result<()> {
-            queue!(
-                self.terminal.backend_mut(),
-                EnterAlternateScreen,
-                EnableBracketedPaste,
-            )?;
-            disable_autowrap(self.terminal.backend_mut())?;
-            self.terminal.hide_cursor()?;
-            self.terminal.backend_mut().flush()
-        })();
-        if let Err(err) = init {
-            let _ = self.exit();
-            return Err(err);
-        }
+        self.session.enter()?;
+        self.frame_cache.reset();
         Ok(())
     }
 
     fn exit(&mut self) -> io::Result<()> {
-        if !self.entered {
-            return Ok(());
-        }
-        self.entered = false;
-
-        // A failed step must not skip the remaining teardown (raw mode in
-        // particular): record the first error and keep going.
-        fn record<T>(result: &mut io::Result<()>, step: io::Result<T>) {
-            if result.is_ok() {
-                *result = step.map(|_| ());
-            }
-        }
-        let mut result: io::Result<()> = Ok(());
-
-        // On Windows, DisableMouseCapture overrides is_ansi_code_supported()
-        // to false, forcing execute_winapi() which touches the real console.
-        // Guard it behind manage_raw_mode so tests (CaptureWriter) don't
-        // interact with the OS console.
-        if self.manage_raw_mode {
-            record(
-                &mut result,
-                (self.disable_mouse_capture)(self.terminal.backend_mut()),
-            );
-        }
-
-        // write_ansi() — always write so tests verify the byte stream.
-        // Clear the alternate screen immediately before leaving it so the
-        // terminal returns to the primary screen free of term-wm's UI data.
-        record(
-            &mut result,
-            queue!(
-                self.terminal.backend_mut(),
-                DisableBracketedPaste,
-                Clear(ClearType::All),
-                LeaveAlternateScreen,
-            ),
-        );
-        record(&mut result, enable_autowrap(self.terminal.backend_mut()));
-        record(&mut result, self.terminal.show_cursor());
-        record(&mut result, self.terminal.backend_mut().flush());
-
-        if self.manage_raw_mode {
-            record(&mut result, (self.disable_raw_mode)());
-        }
-        result
+        self.session.exit()
     }
 
     fn draw<F>(&mut self, f: F) -> io::Result<()>
     where
         F: FnOnce(&mut dyn RenderBackend),
     {
-        // Re-asserted per frame so a terminal reset cannot re-enable wrap.
-        disable_autowrap(self.terminal.backend_mut())?;
-        self.terminal
-            .draw(move |frame| {
-                let area = frame.area();
-                let buffer = std::mem::replace(frame.buffer_mut(), Buffer::empty(area));
-                let mut backend = RatatuiBackend::new_simple(buffer, area);
-                f(&mut backend);
-                *frame.buffer_mut() = backend.buffer;
-            })
-            .map(|_| ())
-            .map_err(|err| io::Error::other(err.to_string()))
+        let area = match self.fixed_area {
+            Some(area) => area,
+            None => {
+                let (width, height) = terminal::size()?;
+                Rect::new(0, 0, width, height)
+            }
+        };
+        let resized = self.buffer.area != area;
+        if resized {
+            self.buffer.resize(area);
+        }
+        self.buffer.reset();
+        // Zero-allocation sentinel: the placeholder is dropped three
+        // lines later when the composed buffer moves back, so it must
+        // not allocate a full-frame Vec<Cell>. If `f` panics, `self.buffer`
+        // keeps the 0x0 sentinel and the next draw() sees `resized`.
+        let buffer = std::mem::replace(&mut self.buffer, Buffer::empty(Rect::default()));
+        let mut backend = RatatuiBackend::new_simple(buffer, area);
+        f(&mut backend);
+        self.buffer = backend.buffer;
+        // A resize passes `clear_display` so the emitter's clear lands
+        // inside the synchronized-output frame, not as a bare sequence.
+        term_wm_render::render_frame(
+            self.session.writer_mut(),
+            &BufferGrid(&self.buffer),
+            area.height,
+            area.width,
+            resized,
+            &mut self.frame_cache,
+            self.wrap_policy,
+        )?;
+        Ok(())
     }
 
     fn repair(&mut self) -> io::Result<()> {
-        // Clear the screen and hide cursor without leaving alternate
-        // screen or toggling raw mode (which would cause flicker).
-        disable_autowrap(self.terminal.backend_mut())?;
-        queue!(self.terminal.backend_mut(), Clear(ClearType::All))?;
-        self.terminal.hide_cursor()?;
-        self.terminal.backend_mut().flush()
+        self.session.repair()?;
+        self.frame_cache.reset();
+        Ok(())
     }
 }
 
@@ -488,9 +438,8 @@ mod tests {
             "exit() must flush DECAWM_ON, not rely on a later flush: {:?}",
             String::from_utf8_lossy(&writer.pending_bytes())
         );
-        // Dropping the target must not emit a stray cursor-show from
-        // ratatui's Terminal::drop: exit() goes through show_cursor(), which
-        // keeps the terminal's hidden-cursor tracking in sync.
+        // Dropping the target must not re-emit teardown: Drop calls
+        // exit(), which early-returns because `entered` is already false.
         writer.clear();
         drop(rt);
         assert!(
@@ -522,17 +471,40 @@ mod tests {
     }
 
     #[test]
+    fn idle_draw_writes_and_flushes_nothing() {
+        // Regression: an unchanged frame must not strand pre-frame
+        // escape bytes in the writer. The second draw paints the same
+        // blank buffer, the emitter returns Ok(false) without writing
+        // or flushing, and draw() must leave the writer untouched.
+        let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
+        rt.enter().expect("enter must succeed");
+        rt.draw(|_| {}).expect("first draw must succeed");
+        writer.clear();
+        rt.draw(|_| {}).expect("idle draw must succeed");
+        assert!(
+            writer.bytes().is_empty(),
+            "idle draw() must commit no bytes: {:?}",
+            String::from_utf8_lossy(&writer.bytes())
+        );
+        assert!(
+            writer.pending_bytes().is_empty(),
+            "idle draw() must strand no unflushed bytes: {:?}",
+            String::from_utf8_lossy(&writer.pending_bytes())
+        );
+    }
+
+    #[test]
     fn enter_raw_mode_failure_emits_no_sequences() {
         reset!(FAIL_ENABLE_CALLS);
         let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
-        rt.manage_raw_mode = true;
-        rt.enable_raw_mode = failing_enable_raw;
-        rt.disable_raw_mode = counting_disable_raw;
-        rt.disable_mouse_capture = |_| Ok(());
+        rt.session.options.manage_raw_mode = true;
+        rt.session.enable_raw_mode = failing_enable_raw;
+        rt.session.disable_raw_mode = counting_disable_raw;
+        rt.session.disable_mouse_capture = |_| Ok(());
         assert!(rt.enter().is_err(), "enter() must fail when raw mode fails");
         assert_eq!(calls!(FAIL_ENABLE_CALLS), 1);
         assert!(
-            !rt.entered,
+            !rt.session.is_entered(),
             "failed raw-mode acquisition must not mark the target entered"
         );
         assert!(
@@ -546,24 +518,31 @@ mod tests {
         reset!(OK_ENABLE_CALLS);
         reset!(OK_DISABLE_CALLS);
         let (writer, attempted) = FailOnHideWriter::new();
-        let backend = CrosstermBackend::new(writer);
-        let terminal = Terminal::with_options(
-            backend,
-            TerminalOptions {
-                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+        let area = Rect::new(0, 0, 80, 24);
+        let mut session = TerminalSession::new(
+            writer,
+            TerminalSessionOptions {
+                manage_raw_mode: true,
+                enable_mouse_capture: false,
+                disable_mouse_capture_on_exit: true,
+                enable_bracketed_paste: true,
             },
-        )
-        .expect("test terminal");
+        );
+        session.enable_raw_mode = counting_enable_raw;
+        session.disable_raw_mode = counting_disable_raw;
+        session.disable_mouse_capture = |_| Ok(());
         let mut rt = ConsoleRenderTarget {
-            terminal,
-            entered: false,
-            manage_raw_mode: true,
-            enable_raw_mode: counting_enable_raw,
-            disable_raw_mode: counting_disable_raw,
-            disable_mouse_capture: |_| Ok(()),
+            session,
+            buffer: Buffer::empty(area),
+            fixed_area: Some(area),
+            wrap_policy: WrapPolicy::production(),
+            frame_cache: FrameCache::new(),
         };
         assert!(rt.enter().is_err(), "enter() must fail when a write fails");
-        assert!(!rt.entered, "rollback must clear the entered flag");
+        assert!(
+            !rt.session.is_entered(),
+            "rollback must clear the entered flag"
+        );
         assert_eq!(calls!(OK_ENABLE_CALLS), 1);
         assert_eq!(
             calls!(OK_DISABLE_CALLS),
@@ -606,6 +585,58 @@ mod tests {
         assert!(
             writer.pending_bytes().is_empty(),
             "repair() must flush DECAWM_OFF: {:?}",
+            String::from_utf8_lossy(&writer.pending_bytes())
+        );
+    }
+
+    #[test]
+    fn draw_eager_clear_clears_pending_wrap_between_rows() {
+        // Headed path under the eager-wrap policy: row 0 writes into the
+        // final column and row 1 paints at column 0 in the SAME frame.
+        // The clearing step must land between the row 0 final glyph and
+        // the row 1 CUP, not after the frame.
+        let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
+        rt.wrap_policy = WrapPolicy::EagerClear;
+        rt.enter().expect("enter must succeed");
+        writer.clear();
+        rt.draw(|backend| {
+            let backend = backend
+                .as_any_mut()
+                .downcast_mut::<RatatuiBackend>()
+                .expect("ratatui backend");
+            let buffer = backend.buffer_mut();
+            buffer.set_string(
+                0,
+                0,
+                format!("{}X", "A".repeat(79)),
+                ratatui::style::Style::default(),
+            );
+            buffer.set_string(0, 1, "Y", ratatui::style::Style::default());
+        })
+        .expect("draw must succeed");
+        let bytes = writer.bytes();
+        let clear_pos = bytes
+            .windows(b"X\x1b[D\x1b[?7l".len())
+            .position(|w| w == b"X\x1b[D\x1b[?7l")
+            .expect("clearing step right after the row 0 final-column glyph");
+        let row2_cup = bytes[clear_pos..]
+            .windows(b"\x1b[2;1H".len())
+            .position(|w| w == b"\x1b[2;1H")
+            .map(|pos| pos.saturating_add(clear_pos))
+            .expect("row 1 CUP after the clearing step");
+        let y_pos = bytes[row2_cup..]
+            .windows(1)
+            .position(|w| w == b"Y")
+            .map(|pos| pos.saturating_add(row2_cup))
+            .expect("row 1 first glyph");
+        assert!(
+            clear_pos < row2_cup && row2_cup < y_pos,
+            "pending wrap must clear between rows inside one frame: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            writer.pending_bytes().is_empty(),
+            "draw() must commit the whole frame in one flush: {:?}",
             String::from_utf8_lossy(&writer.pending_bytes())
         );
     }
