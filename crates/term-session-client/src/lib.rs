@@ -910,11 +910,8 @@ pub fn run_session_with_margin_mode(
     // only this main loop stamps, so a wedged loop still stalls the
     // probe. Windows `cursor::position()` is a local console API and
     // cannot probe a remote terminal, so gating stays off there.
-    let mut gate_on_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
-    #[cfg(not(unix))]
-    {
-        gate_on_terminal = false;
-    }
+    let mut gate_on_terminal =
+        cfg!(unix) && io::stdin().is_terminal() && io::stdout().is_terminal();
     let progress_timeout = client.keepalive_config().map_or_else(
         || KeepaliveConfig::default().progress_timeout,
         |c| c.progress_timeout,
