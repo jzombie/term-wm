@@ -1975,10 +1975,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "muxio-core"
+version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a3fe7b29a8b34b7f531cf8864bcaeaddf3fb751f5694c9e202fee1142e91e2d"
+dependencies = [
+ "once_cell",
+ "tracing",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "muxio-rpc-service"
 version = "0.17.5-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e635752d689f6cf9526f5cc9dd4cd5ea19c53f54e2f2e25a9a65b80519141c3"
+dependencies = [
+ "bitcode",
+ "num_enum",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "muxio-rpc-service"
+version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b03d1157a8aa0a9f2107988e9c56ac7ffae8bc317b0ac4deac3c7c1b9f30308d"
 dependencies = [
  "bitcode",
  "num_enum",
@@ -1993,8 +2015,22 @@ checksum = "406ffc0e7003a14e3f9e9475c17c52ca5412191ee14889e9246ddc22b4f4b6b7"
 dependencies = [
  "async-trait",
  "futures",
- "muxio-core",
- "muxio-rpc-service",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service 0.17.5-alpha",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "muxio-rpc-service-caller"
+version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e110f65881255838c30c640ebbf9e247334633377c301e6cda2730671f7da3e0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
@@ -2007,10 +2043,24 @@ checksum = "b55fa2f501a909b3e5885dd8e865c0aea295093c16b893576e319f7b81dcb99c"
 dependencies = [
  "async-trait",
  "bitcode",
+ "futures",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service 0.17.5-alpha",
+ "tracing",
+]
+
+[[package]]
+name = "muxio-rpc-service-endpoint"
+version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee82604713da88cc1b0b9d94f3394349aa1697697770712c2557973bcbe4fd65"
+dependencies = [
+ "async-trait",
+ "bitcode",
  "bytes",
  "futures",
- "muxio-core",
- "muxio-rpc-service",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
@@ -2023,61 +2073,61 @@ checksum = "9e39b254cca5072190b12f81b907b4c7ef16cd24491e67dc5d880d5e0590b157"
 dependencies = [
  "async-trait",
  "futures-executor",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service 0.17.5-alpha",
+ "muxio-rpc-service-caller 0.17.5-alpha",
+ "muxio-rpc-service-endpoint 0.17.5-alpha",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "muxio-tokio-mpsc-adapter"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993a399f9cc04738e4abad97077de46de339d4d2def0b4734a25a1445746f9e7"
+checksum = "08a5bbc7e93b6bec55eda6fa127c6a0c7f3c9e8cac4438af00c4d74d47253c34"
 dependencies = [
  "async-trait",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "muxio-tokio-rpc-ipc-client"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e6371bca1dfb4bd3b1b0839584f8735585962aaab9b6ae47d8afe1fa8d26714"
+checksum = "3ccec4264ef2bcbb100f164b6add5bd61523f910c1bdf304cea826856358dd7b"
 dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
  "interprocess",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "muxio-tokio-rpc-ipc-server"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71d25e9dc3d15d067d66896a14262c525f6fa5e4ab6905f3a32583d05af0e34c"
+checksum = "95c68f0da3a13172448fa760cbb7c00aef91835b192ebbf521bcb00e7b406655"
 dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
  "interprocess",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
@@ -2372,8 +2422,8 @@ dependencies = [
  "futures-executor",
  "indoc",
  "lexopt",
- "muxio-core",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service-endpoint 0.17.5-alpha",
  "muxio-sync-rpc-server",
  "oxdock-core",
  "oxdock-diagnostics",
@@ -3700,7 +3750,7 @@ dependencies = [
 
 [[package]]
 name = "term-bench"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "clap",
  "crossterm",
@@ -3712,7 +3762,7 @@ dependencies = [
 
 [[package]]
 name = "term-clipboard"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -3725,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "term-logging"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "file-rotate",
  "libc",
@@ -3739,13 +3789,14 @@ dependencies = [
 
 [[package]]
 name = "term-session"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "clap",
  "hostname",
  "interprocess",
  "libc",
- "muxio-core",
+ "muxio-core 0.18.0-alpha",
+ "muxio-tokio-mpsc-adapter",
  "muxio-tokio-rpc-ipc-client",
  "serial_test",
  "tempfile",
@@ -3763,17 +3814,17 @@ dependencies = [
 
 [[package]]
 name = "term-session-client"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "crossbeam-channel",
  "crossterm",
  "hostname",
  "insta",
  "libc",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "muxio-tokio-mpsc-adapter",
  "muxio-tokio-rpc-ipc-client",
  "portable-pty",
@@ -3793,7 +3844,7 @@ dependencies = [
 
 [[package]]
 name = "term-session-mock"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "libc",
  "term-session-muxio-service-definitions",
@@ -3802,25 +3853,25 @@ dependencies = [
 
 [[package]]
 name = "term-session-muxio-service-definitions"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "bitcode",
  "interprocess",
  "libc",
- "muxio-rpc-service",
+ "muxio-rpc-service 0.18.0-alpha",
  "term-wm-config",
  "term-wm-events",
 ]
 
 [[package]]
 name = "term-session-server"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "libc",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "muxio-tokio-rpc-ipc-server",
  "portable-pty",
  "tempfile",
@@ -3837,7 +3888,7 @@ dependencies = [
 
 [[package]]
 name = "term-size-box"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -3845,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "term-sys-io"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "libc",
  "serial_test",
@@ -3855,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "term-test-support"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "serial_test",
  "tokio",
@@ -3863,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "anyhow",
  "clap",
@@ -3872,9 +3923,9 @@ dependencies = [
  "interprocess",
  "libc",
  "line-ending",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "muxio-tokio-mpsc-adapter",
  "muxio-tokio-rpc-ipc-client",
  "oxdock",
@@ -3912,7 +3963,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-config"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "serial_test",
  "tempfile",
@@ -3921,7 +3972,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-console"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "criterion",
  "crossbeam-channel",
@@ -3940,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-core"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "bitflags 2.13.2",
  "console",
@@ -3971,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-crossterm-adapter"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "crossterm",
  "insta",
@@ -3982,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-events"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "bitcode",
  "term-wm-layout-engine",
@@ -3990,14 +4041,14 @@ dependencies = [
 
 [[package]]
 name = "term-wm-layout-engine"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "term-wm-pty-engine"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "ctrlc",
  "indoc",
@@ -4020,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-render"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "ratatui",
  "unicode-width",
@@ -4028,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-sys-ui-components"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -4045,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-ui-components"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "criterion",
  "crossterm",
@@ -4072,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-ui-facade"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "term-wm-core",
  "term-wm-render",
@@ -4082,7 +4133,7 @@ dependencies = [
 
 [[package]]
 name = "term-wm-view"
-version = "0.10.26-alpha"
+version = "0.10.27-alpha"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -4093,9 +4144,9 @@ dependencies = [
 
 [[package]]
 name = "term-wm-vt100"
-version = "0.18.1"
+version = "0.18.1-patch.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4224e023e1d961a5458c0b46bd5f6977afc461637b6f22a84e7c60fd4a03e162"
+checksum = "57b6bad3a07b798447444c3984ceffc1e11748b6433af8eabc9dacc956bd7b88"
 dependencies = [
  "itoa",
  "unicode-width",

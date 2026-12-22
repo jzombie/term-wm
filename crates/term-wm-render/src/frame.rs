@@ -288,7 +288,6 @@ fn render_row_bytes<G: FrameGrid + ?Sized>(
     row: u16,
     render_cols: u16,
     cols: u16,
-    eager_margin: bool,
     scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     scratch.extend_from_slice(SGR_RESET);
@@ -317,11 +316,15 @@ fn render_row_bytes<G: FrameGrid + ?Sized>(
             active_style = style;
         }
 
-        // Eager-margin hosts never print into the final column (see
-        // [`WrapPolicy::EagerMargin`]); a wide glyph straddling the
-        // margin boundary would occupy it, so it degrades to a space
-        // and ends the row.
-        let crosses_margin = eager_margin && col.saturating_add(width) > render_cols;
+        // A wide glyph straddling the right edge (`col + width` past
+        // `render_cols`) cannot print under either wrap policy: under
+        // EagerMargin it would occupy the never-printed final column
+        // (see [`WrapPolicy::EagerMargin`]), and under Lazy it would
+        // emit two columns into a one-column slot and wrap onto the
+        // next row (or scroll on the final row). A glyph that fits
+        // cleanly ends exactly at `render_cols`, so only a true
+        // straddle degrades to a space and ends the row.
+        let crosses_margin = col.saturating_add(width) > render_cols;
         if contents.is_empty() || crosses_margin {
             scratch.push(b' ');
         } else {
@@ -496,14 +499,7 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     let mut render_one_row = |row: u16| -> io::Result<()> {
         cache.scratch.clear();
         if row < render_rows {
-            render_row_bytes(
-                grid,
-                row,
-                render_cols,
-                cols,
-                eager_margin,
-                &mut cache.scratch,
-            )?;
+            render_row_bytes(grid, row, render_cols, cols, &mut cache.scratch)?;
         } else {
             // Target rows with no grid content stay blank under default
             // attributes.
@@ -912,6 +908,68 @@ mod tests {
                 .windows(b"\x1b[K \x1b[1;4H\x1b[0m\x1b[K".len())
                 .any(|w| w == b"\x1b[K \x1b[1;4H\x1b[0m\x1b[K"),
             "space must fill the last painted column, then erase the final column: {text:?}"
+        );
+    }
+
+    #[test]
+    fn lazy_wide_glyph_straddling_right_edge_degrades_to_space() {
+        // 1x5 inner "ABC\u{4e2d}" (\u{4e2d} at col 3, width 2) truncated to a
+        // 1x4 Lazy target: col + width (5) > render_cols (4) is a true
+        // straddle under every wrap policy, so the glyph must degrade
+        // to a space rather than emit two columns into the single
+        // remaining column (which would wrap or scroll the receiver).
+        let grid = grid(&["ABC\u{4e2d}"], (0, 0));
+        let mut writer = CountingWriter::default();
+        let mut cache = FrameCache::new();
+        let painted = render_frame(
+            &mut writer,
+            &grid,
+            1,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::Lazy,
+        )
+        .unwrap();
+        assert!(painted);
+        let bytes = writer.flushed();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            bytes.contains(&b'A') && bytes.contains(&b'B') && bytes.contains(&b'C'),
+            "fitting glyphs must print: {text:?}"
+        );
+        assert!(
+            !bytes
+                .windows("\u{4e2d}".len())
+                .any(|w| w == "\u{4e2d}".as_bytes()),
+            "straddling wide glyph must never print under Lazy: {text:?}"
+        );
+    }
+
+    /// A wide glyph that ends exactly at the right edge
+    /// (`col + width == render_cols`) fits under Lazy and must print.
+    #[test]
+    fn lazy_wide_glyph_ending_at_right_edge_prints() {
+        let grid = grid(&["AB\u{4e2d}"], (0, 0));
+        let mut writer = CountingWriter::default();
+        let mut cache = FrameCache::new();
+        render_frame(
+            &mut writer,
+            &grid,
+            1,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::Lazy,
+        )
+        .unwrap();
+        let bytes = writer.flushed();
+        assert!(
+            bytes
+                .windows("\u{4e2d}".len())
+                .any(|w| w == "\u{4e2d}".as_bytes()),
+            "edge-fitting wide glyph must print under Lazy: {:?}",
+            String::from_utf8_lossy(&bytes)
         );
     }
 

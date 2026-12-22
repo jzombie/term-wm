@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [0.10.27-alpha] - 2026-12-22
+
+### Fixed
+
+- Sessions no longer stay shrunk to a disconnected viewer's size after an abrupt network drop; the stale viewer is now detected and removed automatically (#456). Detection through an SSH-attached terminal currently applies on Unix only.
+
 ## [0.10.26-alpha] - 2026-12-22
 
 ### Fixed
