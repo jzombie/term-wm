@@ -262,6 +262,26 @@ tokio = { workspace = true }
 [lints]
 workspace = true
 
+# Local development patch: use the sibling rust-muxio checkout (branch
+# 141-transport-keepalive-...) so the gateway and viewer get transport
+# keepalive (half-open/silent peers fire ClientDisconnected, fixing the
+# ghost-viewer geometry pin in #456) before a muxio release containing
+# #141 is published. Remove this patch, and bump the muxio versions
+# above, once that release is available. Also patches term-wm-vt100 to
+# the sibling checkout (branch feat/resize-parser-grid), which adds
+# `Screen::clear_alternate_grid` for parser-free alt-grid clearing on
+# resize; remove that entry and bump the vt100 version once a release
+# containing it is published.
+[patch.crates-io]
+term-wm-vt100 = { path = "../term-wm-vt100" }
+muxio-core = { path = "../rust-muxio/core" }
+muxio-rpc-service = { path = "../rust-muxio/extensions/muxio-rpc-service" }
+muxio-rpc-service-caller = { path = "../rust-muxio/extensions/muxio-rpc-service-caller" }
+muxio-rpc-service-endpoint = { path = "../rust-muxio/extensions/muxio-rpc-service-endpoint" }
+muxio-tokio-mpsc-adapter = { path = "../rust-muxio/extensions/muxio-tokio-mpsc-adapter" }
+muxio-tokio-rpc-ipc-client = { path = "../rust-muxio/extensions/muxio-tokio-rpc-ipc-client" }
+muxio-tokio-rpc-ipc-server = { path = "../rust-muxio/extensions/muxio-tokio-rpc-ipc-server" }
+
 [profile.release]
 lto = true
 codegen-units = 1

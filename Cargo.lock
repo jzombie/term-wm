@@ -1967,18 +1967,15 @@ dependencies = [
 [[package]]
 name = "muxio-core"
 version = "0.17.5-alpha"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b7252223acff5c01fe65f39d38930baf9167f88352a5e8c7c9582846d381fd4"
 dependencies = [
  "once_cell",
  "tracing",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "muxio-rpc-service"
 version = "0.17.5-alpha"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e635752d689f6cf9526f5cc9dd4cd5ea19c53f54e2f2e25a9a65b80519141c3"
 dependencies = [
  "bitcode",
  "num_enum",
@@ -1988,8 +1985,6 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service-caller"
 version = "0.17.5-alpha"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "406ffc0e7003a14e3f9e9475c17c52ca5412191ee14889e9246ddc22b4f4b6b7"
 dependencies = [
  "async-trait",
  "futures",
@@ -2002,8 +1997,6 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service-endpoint"
 version = "0.17.5-alpha"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b55fa2f501a909b3e5885dd8e865c0aea295093c16b893576e319f7b81dcb99c"
 dependencies = [
  "async-trait",
  "bitcode",
@@ -2034,8 +2027,6 @@ dependencies = [
 [[package]]
 name = "muxio-tokio-mpsc-adapter"
 version = "0.17.5-alpha"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993a399f9cc04738e4abad97077de46de339d4d2def0b4734a25a1445746f9e7"
 dependencies = [
  "async-trait",
  "muxio-core",
@@ -2049,8 +2040,6 @@ dependencies = [
 [[package]]
 name = "muxio-tokio-rpc-ipc-client"
 version = "0.17.5-alpha"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e6371bca1dfb4bd3b1b0839584f8735585962aaab9b6ae47d8afe1fa8d26714"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2067,8 +2056,6 @@ dependencies = [
 [[package]]
 name = "muxio-tokio-rpc-ipc-server"
 version = "0.17.5-alpha"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71d25e9dc3d15d067d66896a14262c525f6fa5e4ab6905f3a32583d05af0e34c"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3746,6 +3733,7 @@ dependencies = [
  "interprocess",
  "libc",
  "muxio-core",
+ "muxio-tokio-mpsc-adapter",
  "muxio-tokio-rpc-ipc-client",
  "serial_test",
  "tempfile",
@@ -4094,8 +4082,6 @@ dependencies = [
 [[package]]
 name = "term-wm-vt100"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4224e023e1d961a5458c0b46bd5f6977afc461637b6f22a84e7c60fd4a03e162"
 dependencies = [
  "itoa",
  "unicode-width",

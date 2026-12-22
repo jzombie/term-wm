@@ -216,10 +216,19 @@ fn sanitize_child_environment_with_lc_ctype(command: &mut CommandBuilder, lc_cty
 /// diff-based repaints skip default-blank cells, so stale cells from
 /// the old width (a scrollbar column, say) would otherwise survive
 /// at their old positions. Main-screen grids keep their reflow.
+///
+/// The clear is a direct grid-cell reset, never synthetic bytes fed
+/// through the parser: the reader thread feeds arbitrary OS read
+/// chunks to the same parser, so a chunk boundary can split an
+/// in-flight escape or UTF-8 sequence, and injected bytes would be
+/// consumed as part of that sequence (aborting it and printing the
+/// remainder as literal garbage). An `ED 2` erase would also flood
+/// every cell with the active background color (Background Color
+/// Erase) instead of default blank cells.
 fn resize_parser_grid(parser: &mut term_wm_vt100::Parser, old_cols: u16, size: PtySize) {
     parser.screen_mut().set_size(size.rows, size.cols);
     if size.cols != old_cols && parser.screen().alternate_screen() {
-        parser.process(b"\x1b[2J");
+        parser.screen_mut().clear_alternate_grid();
     }
 }
 
@@ -2358,19 +2367,91 @@ mod tests {
             },
         );
 
-        for c in 0..79 {
-            let cell = parser.screen().cell(0, c).expect("cell");
-            assert!(
-                cell.contents().is_empty() || cell.contents() == " ",
-                "alt grid cell (0,{c}) must be cleared after width change, got {:?}",
-                cell.contents()
-            );
+        for r in 0..24 {
+            for c in 0..79 {
+                let cell = parser.screen().cell(r, c).expect("cell");
+                assert!(
+                    cell.contents().is_empty() || cell.contents() == " ",
+                    "alt grid cell ({r},{c}) must be cleared after width change, got {:?}",
+                    cell.contents()
+                );
+                // The active red background (set above) must not flood the
+                // cleared grid via Background Color Erase.
+                assert_eq!(
+                    cell.bgcolor(),
+                    term_wm_vt100::Color::Default,
+                    "alt grid cell ({r},{c}) background must reset to default"
+                );
+                assert_eq!(
+                    cell.fgcolor(),
+                    term_wm_vt100::Color::Default,
+                    "alt grid cell ({r},{c}) foreground must reset to default"
+                );
+            }
         }
 
         // A diff-style repaint at the new last column lands cleanly.
         parser.process(b"\x1b[1;79H\xe2\x96\x88");
         assert_eq!(parser.screen().cell(0, 78).expect("cell").contents(), "█");
         assert_eq!(parser.screen().cell(0, 77).expect("cell").contents(), "");
+    }
+
+    #[test]
+    fn resize_parser_grid_preserves_split_osc_across_width_change() {
+        // Regression: the reader thread can deliver byte chunks that
+        // split an escape sequence (here an OSC window-title set) at
+        // any boundary. The resize clear must not feed bytes through
+        // the parser between the split halves, or the remainder of the
+        // sequence prints onto the alt screen as literal garbage.
+        let mut parser = term_wm_vt100::Parser::new(24, 80, 0);
+        parser.process(b"\x1b[?1049h\x1b]0;part");
+
+        resize_parser_grid(
+            &mut parser,
+            80,
+            PtySize {
+                rows: 24,
+                cols: 79,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        );
+
+        // The second half terminates the OSC cleanly; following text
+        // prints normally and no fragment of the title leaks as text.
+        parser.process(b"ial title\x07XYZ");
+        assert_eq!(parser.screen().cell(0, 0).expect("cell").contents(), "X");
+        assert_eq!(parser.screen().cell(0, 1).expect("cell").contents(), "Y");
+        assert_eq!(parser.screen().cell(0, 2).expect("cell").contents(), "Z");
+        assert!(
+            !parser.screen().contents().contains("ial"),
+            "split OSC title bytes must not leak onto the screen"
+        );
+    }
+
+    #[test]
+    fn resize_parser_grid_preserves_split_csi_across_width_change() {
+        // Same split-sequence hazard for a CSI SGR sequence: clearing
+        // must leave the in-flight sequence untouched so its second
+        // half still executes with the intended attributes.
+        let mut parser = term_wm_vt100::Parser::new(24, 80, 0);
+        parser.process(b"\x1b[?1049h\x1b[38;2;10");
+
+        resize_parser_grid(
+            &mut parser,
+            80,
+            PtySize {
+                rows: 24,
+                cols: 79,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        );
+
+        parser.process(b"0;20;30mQ");
+        let cell = parser.screen().cell(0, 0).expect("cell");
+        assert_eq!(cell.contents(), "Q");
+        assert_eq!(cell.fgcolor(), term_wm_vt100::Color::Rgb(100, 20, 30));
     }
 
     #[test]

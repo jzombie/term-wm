@@ -225,7 +225,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: term_session_mock <echo|osc52|osc52_alive|sleep|exit|spawn_child|check_pid|pwd|envvar> [args]"
+            "Usage: term_session_mock <echo|osc52|osc52_alive|sleep|flood|exit|spawn_child|check_pid|pwd|envvar> [args]"
         );
         std::process::exit(1);
     }
@@ -319,6 +319,26 @@ fn main() {
         "sleep" => {
             let ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(1000);
             std::thread::sleep(Duration::from_millis(ms));
+        }
+        "flood" => {
+            // Continuous PTY output at a steady rate until the session
+            // is killed (write failure on a closed PTY) or the process
+            // is signalled. Used to backpressure a viewer that stops
+            // reading: kernel socket buffers fill while the flood runs.
+            #[cfg(windows)]
+            win_console::enable_raw_vt();
+
+            let mut stdout = io::stdout();
+            let chunk = [b'x'; 4096];
+            loop {
+                if stdout.write_all(&chunk).is_err() {
+                    break;
+                }
+                if stdout.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         "spawn_child" => {
             #[cfg(windows)]

@@ -6,7 +6,9 @@ use muxio_core::rpc::rpc_internals::RpcStreamEvent;
 use muxio_rpc_service::prebuffered::RpcMethodPrebuffered;
 use muxio_rpc_service_caller::prebuffered::RpcCallPrebuffered;
 use muxio_rpc_service_endpoint::{RpcServiceEndpointInterface, StreamResponder};
-use muxio_tokio_rpc_ipc_server::{RpcIpcConnectionContextHandle, RpcIpcServer, RpcIpcServerEvent};
+use muxio_tokio_rpc_ipc_server::{
+    KeepaliveConfig, RpcIpcConnectionContextHandle, RpcIpcServer, RpcIpcServerEvent,
+};
 use portable_pty::PtySize;
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot};
 
@@ -1091,8 +1093,26 @@ async fn spawn_kill_escalation(
 
 /// Run the gateway daemon. Hosts every channel in one process; returns after
 /// a `ShutdownGateway` (or transport error).
+///
+/// Transport keepalive is enabled with muxio's default cadence (5s ping /
+/// 15s idle silence): a viewer that vanishes without closing its socket
+/// (half-open forwarded connection, wedged client loop) stops answering
+/// pings, the server watchdog tears the connection down through the usual
+/// EOF path, and the resulting `ClientDisconnected` evicts the ghost so it
+/// stops pinning shared session geometry (#456).
 pub async fn run_gateway(
     gateway: ChannelName,
+) -> Result<i32, Box<dyn std::error::Error + Send + Sync>> {
+    run_gateway_with_keepalive_config(gateway, Some(KeepaliveConfig::default())).await
+}
+
+/// [`run_gateway`] with an explicit transport keepalive configuration,
+/// applied to every accepted connection. `None` restores the pre-keepalive
+/// behavior (disconnects are detected only on socket EOF/error); tests use
+/// short intervals to exercise ghost eviction without production timeouts.
+pub async fn run_gateway_with_keepalive_config(
+    gateway: ChannelName,
+    keepalive_config: Option<KeepaliveConfig>,
 ) -> Result<i32, Box<dyn std::error::Error + Send + Sync>> {
     let socket_name = gateway.to_string();
     let state: SharedState = Arc::new(ServerState {
@@ -1108,7 +1128,7 @@ pub async fn run_gateway(
     });
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let server = RpcIpcServer::new(Some(event_tx));
+    let server = RpcIpcServer::new(Some(event_tx)).with_keepalive_config(keepalive_config);
     let endpoint = server.endpoint();
 
     // ── Attach ────────────────────────────────────────────────────────
@@ -2170,12 +2190,13 @@ mod tests {
         channels.insert(name.clone(), channel);
         let (write_tx, _write_rx) = mpsc::unbounded_channel();
         let conn = ConnEntry {
-            handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
+            handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
                 write_tx,
-                conn_id: 1,
-                is_connected: Arc::new(AtomicBool::new(true)),
-                dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-            })),
+                1,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(Mutex::new(RpcDispatcher::new())),
+                None,
+            ))),
             state: ConnState::Attached(name),
             hostname: String::new(),
             connected_at_unix: 0,
@@ -2410,12 +2431,13 @@ mod tests {
             state.conns.write().await.insert(
                 conn_id,
                 ConnEntry {
-                    handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
-                        write_tx: mpsc::unbounded_channel().0,
+                    handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
+                        mpsc::unbounded_channel().0,
                         conn_id,
-                        is_connected: Arc::new(AtomicBool::new(true)),
-                        dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-                    })),
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::new(Mutex::new(RpcDispatcher::new())),
+                        None,
+                    ))),
                     state: ConnState::Attached(name.clone()),
                     hostname: String::new(),
                     connected_at_unix: 0,
@@ -2591,12 +2613,13 @@ mod tests {
         let name = ChannelName::parse("test/coalesce").expect("parse");
         let (write_tx2, _write_rx2) = mpsc::unbounded_channel();
         let conn2 = ConnEntry {
-            handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
-                write_tx: write_tx2,
-                conn_id: 2,
-                is_connected: Arc::new(AtomicBool::new(true)),
-                dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-            })),
+            handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
+                write_tx2,
+                2,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(Mutex::new(RpcDispatcher::new())),
+                None,
+            ))),
             state: ConnState::Attached(name.clone()),
             hostname: String::new(),
             connected_at_unix: 0,
@@ -2647,12 +2670,13 @@ mod tests {
         let state = state_with_input(input_tx);
         let (write_tx, _write_rx) = mpsc::unbounded_channel();
         let conn = ConnEntry {
-            handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
+            handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
                 write_tx,
-                conn_id: 99,
-                is_connected: Arc::new(AtomicBool::new(true)),
-                dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-            })),
+                99,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(Mutex::new(RpcDispatcher::new())),
+                None,
+            ))),
             state: ConnState::Unattached,
             hostname: String::new(),
             connected_at_unix: 0,
@@ -2687,12 +2711,13 @@ mod tests {
         for cid in [2, 3] {
             let (write_tx, _write_rx) = mpsc::unbounded_channel();
             let conn = ConnEntry {
-                handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
+                handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
                     write_tx,
-                    conn_id: cid,
-                    is_connected: Arc::new(AtomicBool::new(true)),
-                    dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-                })),
+                    cid,
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(Mutex::new(RpcDispatcher::new())),
+                    None,
+                ))),
                 state: ConnState::Attached(name.clone()),
                 hostname: String::new(),
                 connected_at_unix: 0,
@@ -2792,12 +2817,13 @@ mod tests {
             let mut guard = ch.lock().await;
             let (write_tx, _write_rx) = mpsc::unbounded_channel();
             guard.internal_wm_caller = Some(RpcIpcConnectionContextHandle(Arc::new(
-                RpcIpcConnectionContext {
+                RpcIpcConnectionContext::new(
                     write_tx,
-                    conn_id: 999,
-                    is_connected: Arc::new(AtomicBool::new(true)),
-                    dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-                },
+                    999,
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(Mutex::new(RpcDispatcher::new())),
+                    None,
+                ),
             )));
         }
         let info = UserInfo {
@@ -2933,12 +2959,13 @@ mod tests {
             conns.insert(
                 cid,
                 ConnEntry {
-                    handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
+                    handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
                         write_tx,
-                        conn_id: cid,
-                        is_connected: Arc::new(AtomicBool::new(true)),
-                        dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-                    })),
+                        cid,
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::new(Mutex::new(RpcDispatcher::new())),
+                        None,
+                    ))),
                     state: ConnState::Attached(name.clone()),
                     hostname: String::new(),
                     connected_at_unix: 0,
@@ -2964,12 +2991,13 @@ mod tests {
             conns.insert(
                 cid,
                 ConnEntry {
-                    handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
+                    handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
                         write_tx,
-                        conn_id: cid,
-                        is_connected: Arc::new(AtomicBool::new(true)),
-                        dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-                    })),
+                        cid,
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::new(Mutex::new(RpcDispatcher::new())),
+                        None,
+                    ))),
                     state: ConnState::Attached(name.clone()),
                     hostname: String::new(),
                     connected_at_unix: 0,
@@ -2996,12 +3024,13 @@ mod tests {
         conns.insert(
             7,
             ConnEntry {
-                handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext {
+                handle: RpcIpcConnectionContextHandle(Arc::new(RpcIpcConnectionContext::new(
                     write_tx,
-                    conn_id: 7,
-                    is_connected: Arc::new(AtomicBool::new(true)),
-                    dispatcher: Arc::new(Mutex::new(RpcDispatcher::new())),
-                })),
+                    7,
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(Mutex::new(RpcDispatcher::new())),
+                    None,
+                ))),
                 state: ConnState::Attached(name.clone()),
                 hostname: String::new(),
                 connected_at_unix: 0,

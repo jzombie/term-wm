@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use muxio_rpc_service_endpoint::RpcServiceEndpointInterface;
 use muxio_tokio_mpsc_adapter::ChannelCallerExt;
-use muxio_tokio_rpc_ipc_client::{RpcCallPrebuffered, RpcIpcClient, RpcServiceCallerInterface};
+use muxio_tokio_rpc_ipc_client::{
+    KeepaliveConfig, ProgressProbe, RpcCallPrebuffered, RpcIpcClient, RpcServiceCallerInterface,
+};
 use portable_pty::PtySize;
 use term_clipboard::{Clipboard, Osc52Extractor};
 use term_session_muxio_service_definitions::{
@@ -21,7 +23,7 @@ use term_session_muxio_service_definitions::{
 };
 #[cfg(unix)]
 use term_sys_io::redirect_fd_to_tracing;
-use term_wm_crossterm_adapter::{TerminalSession, TerminalSessionOptions};
+use term_wm_crossterm_adapter::{TerminalSession, TerminalSessionOptions, set_mouse_capture_with};
 use term_wm_events::{Event, KeyKind, KeyModifiers, MouseEventKind};
 use term_wm_pty_engine::Pane;
 use term_wm_pty_engine::input_encoding::{key_to_bytes, mouse_event_to_bytes};
@@ -176,15 +178,25 @@ pub fn init_terminal<W: Write>(writer: W) -> io::Result<TerminalGuard<W>> {
     // and bench entrypoints: raw mode only when stdin is a terminal,
     // mouse capture and bracketed paste on. Enter queues the canonical
     // sequence and flushes once; exit flushes before disabling raw mode.
+    let stdin_is_terminal = std::io::stdin().is_terminal();
     let mut session = TerminalSession::new(
         writer,
         TerminalSessionOptions {
-            manage_raw_mode: std::io::stdin().is_terminal(),
+            manage_raw_mode: stdin_is_terminal,
             enable_mouse_capture: true,
             disable_mouse_capture_on_exit: true,
             enable_bracketed_paste: true,
         },
     );
+    if !stdin_is_terminal {
+        // Redirected stdin: keep the mouse sequences byte-identical on
+        // the writer (ANSI only) without crossterm's Win32 console-mode
+        // calls or the disable drain sleep, which target a console
+        // input handle this process does not own when stdin is not a
+        // terminal (redirected console hosts, unit-test writers).
+        session.enable_mouse_capture = |w| set_mouse_capture_with(w, true);
+        session.disable_mouse_capture = |w| set_mouse_capture_with(w, false);
+    }
     session.enter()?;
     Ok(TerminalGuard { session })
 }
@@ -335,6 +347,18 @@ fn client_ssh_port() -> Option<u16> {
     None
 }
 
+/// Transport keepalive configuration for the long-lived viewer connection:
+/// muxio's default cadence (5s ping / 15s idle) plus an application-progress
+/// probe. The probe is stamped once per main-loop iteration in
+/// `run_session_with_margin_mode` (that loop wakes at least every 100ms via
+/// its timer branch, so an idle-but-healthy viewer never goes stale). If the
+/// loop wedges outside muxio, stamps stop, pongs stop, and the server
+/// watchdog declares this viewer dead and evicts it instead of leaving a
+/// ghost that pins the shared session geometry (#456).
+fn session_keepalive_config() -> KeepaliveConfig {
+    KeepaliveConfig::default().with_progress(ProgressProbe::new())
+}
+
 /// Connect to a term-session gateway and run the TUI viewer for `channel`.
 ///
 /// This function is synchronous. It creates a background tokio runtime for
@@ -398,10 +422,17 @@ pub fn run_session_with_margin_mode(
     let rt =
         tokio::runtime::Runtime::new().map_err(|e| io::Error::other(format!("runtime: {e}")))?;
 
-    // Connect via muxio IPC
+    // Connect via muxio IPC, with transport keepalive + progress probe
+    // (see `session_keepalive_config`).
     let client: Arc<RpcIpcClient> = rt
-        .block_on(RpcIpcClient::new(socket_path))
+        .block_on(RpcIpcClient::new_with_keepalive_config(
+            socket_path,
+            Some(session_keepalive_config()),
+        ))
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, format!("{e:?}")))?;
+    // Stamp across setup stages so a slow connect/handshake cannot let
+    // the probe go stale before the main loop starts stamping.
+    client.mark_progress();
 
     // ABI/transport fault interception: a decode/parse fault during the
     // handshake (e.g. an upgraded client against a legacy daemon on the same
@@ -506,6 +537,7 @@ pub fn run_session_with_margin_mode(
         )
         .await
         .map_err(|e| abi_fault(&e))?;
+        client.mark_progress();
         // 2) Spawn: join/respawn the session (cmd travels via Spawn).
         let cmd = if cmd.is_empty() {
             None
@@ -534,6 +566,7 @@ pub fn run_session_with_margin_mode(
         )
         .await
         .map_err(|e| abi_fault(&e))?;
+        client.mark_progress();
         let _ = conn_id;
         Ok::<(u16, u16), io::Error>((actual_cols, actual_rows))
     })?;
@@ -729,19 +762,40 @@ pub fn run_session_with_margin_mode(
     // returning (or rebinding to another channel) drops it, so the next
     // attach repaints fully.
     let mut render_cache = RenderCache::new();
-    // Physical target width for the serializer; updated on local
-    // resize events.
+    // Physical target dimensions for the serializer; updated on local
+    // resize events. These are this viewer's own terminal rows/cols, NOT
+    // the inner screen's: when a smaller viewer shrinks the shared
+    // session, the inner grid has fewer rows than this terminal, and
+    // only the physical height lets the serializer blank the surplus
+    // rows instead of leaving stale content on screen.
     let mut local_cols = term_cols;
+    let mut local_rows = term_rows;
     {
         let parser = pane.shared_parser();
         let parser = parser.lock().unwrap_or_else(|e| e.into_inner());
         let screen = parser.screen();
-        let (rows, _screen_cols) = screen.size();
-        render_frame(&mut out, screen, rows, local_cols, false, &mut render_cache)?;
+        render_frame(
+            &mut out,
+            screen,
+            local_rows,
+            local_cols,
+            false,
+            &mut render_cache,
+        )?;
     }
+    // Final setup-stage stamp: subscribe/init/first paint above can take
+    // arbitrarily long on a slow link, and the main loop's first
+    // iteration must not inherit an already-stale probe.
+    client.mark_progress();
 
     let mut pending_input: Option<Event> = None;
     loop {
+        // Liveness proof for the server keepalive watchdog (#456): stamp
+        // once per iteration. The select below wakes at least every 100ms
+        // (timer branch), so a healthy idle viewer keeps stamping; a wedged
+        // loop stops, pongs cease, and the server evicts this viewer.
+        client.mark_progress();
+
         let mut force_render = false;
         let mut clear_display = false;
 
@@ -907,6 +961,7 @@ pub fn run_session_with_margin_mode(
                 }
                 Event::Resize(w, h) => {
                     local_cols = w.max(MIN_TERM_COLS);
+                    local_rows = h.max(MIN_TERM_ROWS);
                     let size = PtySize {
                         rows: h.max(MIN_TERM_ROWS),
                         cols: pty_cols_for_host(w, WrapPolicy::production(), margin_mode),
@@ -935,16 +990,19 @@ pub fn run_session_with_margin_mode(
             return Err(io::Error::other("connection to session server lost"));
         }
 
-        // Full-frame explicit row-by-row render
+        // Full-frame explicit row-by-row render. The target height is the
+        // physical terminal height (`local_rows`), never the inner
+        // screen's row count: the shared session may be shorter (smaller
+        // viewer attached) or temporarily taller (local shrink awaiting
+        // the server round-trip) than this terminal.
         if has_new_data || force_render {
             let parser = pane.shared_parser();
             let parser = parser.lock().unwrap_or_else(|e| e.into_inner());
             let screen = parser.screen();
-            let (rows, _screen_cols) = screen.size();
             render_frame(
                 &mut out,
                 screen,
-                rows,
+                local_rows,
                 local_cols,
                 clear_display,
                 &mut render_cache,
@@ -1514,6 +1572,32 @@ mod tests {
         assert!(!output.contains("\x1b\x1b"), "no double ESC sequences");
     }
 
+    #[test]
+    fn render_frame_blanks_surplus_rows_when_inner_screen_shrinks() {
+        // A smaller viewer shrinks the shared inner screen (24x80 ->
+        // 10x40) while this viewer's physical terminal stays 24x80.
+        // Rendering at the physical target height must blank rows
+        // 10..24; passing the inner row count as the target height
+        // (the old behavior) skipped the blanking branch entirely and
+        // stranded stale rows on the larger terminal.
+        let mut parser = term_wm_vt100::Parser::new(24, 80, 0);
+        parser.process(b"hello");
+        let mut cache = RenderCache::new();
+        let mut buf: Vec<u8> = Vec::new();
+        render_frame(&mut buf, parser.screen(), 24, 80, false, &mut cache).unwrap();
+
+        parser.screen_mut().set_size(10, 40);
+        buf.clear();
+        render_frame(&mut buf, parser.screen(), 24, 80, false, &mut cache).unwrap();
+        let output = String::from_utf8_lossy(&buf);
+        for row in 11..=24 {
+            assert!(
+                output.contains(&format!("\x1b[{row};1H\x1b[0m\x1b[K")),
+                "row {row} must be blanked after inner shrink: {output:?}"
+            );
+        }
+    }
+
     // ── issue #115 round-trip tests ─────────────────────────────────────
     // A rendered frame re-fed into a fresh outer parser must reproduce the
     // inner grid: colors stay cell-local, the cursor clamps to the final
@@ -1545,6 +1629,28 @@ mod tests {
         let mut outer = term_wm_vt100::Parser::new(target_rows, target_cols, 0);
         outer.process(&frame);
         outer
+    }
+
+    #[test]
+    fn render_frame_round_trip_lazy_wide_glyph_straddle_degrades() {
+        // 1x5 inner "ABC\u{4e2d}" rendered to a 1x4 Lazy target: the
+        // width-2 glyph at col 3 straddles the right edge (3 + 2 > 4)
+        // and must degrade to a space at col 3 without wrapping or
+        // scrolling the single-row outer parser (a scroll would lose
+        // the "ABC" prefix entirely).
+        let outer = round_trip("ABC\u{4e2d}".as_bytes(), 1, 5, 1, 4);
+        assert_eq!(outer.screen().cell(0, 2).expect("cell").contents(), "C");
+        let last = outer.screen().cell(0, 3).expect("cell");
+        assert!(
+            last.contents().is_empty() || last.contents() == " ",
+            "straddling glyph must degrade to a blank at col 3, got {:?}",
+            last.contents()
+        );
+        assert!(
+            outer.screen().contents().contains("ABC"),
+            "outer parser must not scroll: {:?}",
+            outer.screen().contents()
+        );
     }
 
     /// Regression guard for the `ScreenGrid` attribute mapping: every
