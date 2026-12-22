@@ -197,6 +197,8 @@ impl<W: Write> Drop for TerminalGuard<W> {
             let _ = writer.queue(DisableBracketedPaste);
             let _ = writer.queue(Show);
             let _ = writer.queue(LeaveAlternateScreen);
+            // Restore primary-screen autowrap in case teardown interrupted a frame.
+            let _ = writer.write_all(DECAWM_ON);
             if std::io::stdin().is_terminal() {
                 let _ = disable_raw_mode();
             }
@@ -1684,6 +1686,29 @@ mod tests {
                 .windows(b"\x1b[?1000l".len())
                 .any(|w| w == b"\x1b[?1000l"),
             "TerminalGuard teardown must emit the mouse-disable ANSI"
+        );
+    }
+
+    #[test]
+    fn terminal_guard_teardown_writes_decawm_on() {
+        let (writer, buf) = TestWriter::new();
+        {
+            let _guard = TerminalGuard {
+                writer: Some(writer),
+            };
+        }
+        let bytes = buf.lock().unwrap();
+        let leave_pos = bytes
+            .windows(b"\x1b[?1049l".len())
+            .position(|w| w == b"\x1b[?1049l")
+            .expect("TerminalGuard teardown must leave the alternate screen");
+        let decawm_pos = bytes
+            .windows(b"\x1b[?7h".len())
+            .position(|w| w == b"\x1b[?7h")
+            .expect("TerminalGuard teardown must emit \\x1b[?7h");
+        assert!(
+            decawm_pos > leave_pos,
+            "autowrap must be re-enabled after leaving the alternate screen"
         );
     }
 
