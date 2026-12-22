@@ -615,9 +615,10 @@ mod tests {
         })
         .expect("draw must succeed");
         let bytes = writer.bytes();
+        let clear_seq: Vec<u8> = [b"X".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
         let clear_pos = bytes
-            .windows(b"X\x1b[D\x1b[?7l".len())
-            .position(|w| w == b"X\x1b[D\x1b[?7l")
+            .windows(clear_seq.len())
+            .position(|w| w == clear_seq.as_slice())
             .expect("clearing step right after the row 0 final-column glyph");
         let row2_cup = bytes[clear_pos..]
             .windows(b"\x1b[2;1H".len())

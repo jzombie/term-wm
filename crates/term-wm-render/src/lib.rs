@@ -66,11 +66,11 @@ pub enum WrapPolicy {
     /// re-printing the boundary cell when the cursor sits at the margin.
     Lazy,
     /// Eager-wrap / classic-conhost hosts: after each write into the
-    /// terminal's final column, emit [`CURSOR_BACKWARD_1`] plus
-    /// [`DECAWM_OFF`] to clear the pending wrap conhost leaves behind
-    /// (its CUP handling does not clear it, displacing the next row's
-    /// first printable character to the last column), and clamp the
-    /// cursor via CUP without re-printing.
+    /// terminal's final column, emit [`EAGER_WRAP_CLEAR`] (`CSI D`, CR,
+    /// and [`DECAWM_OFF`]) to clear the pending wrap conhost leaves
+    /// behind (its CUP handling does not clear it, displacing the next
+    /// row's first printable character to the last column), and clamp
+    /// the cursor via CUP without re-printing.
     EagerClear,
 }
 
@@ -86,9 +86,14 @@ impl WrapPolicy {
     }
 }
 
-/// Cursor-backward-one (`CSI D`): a DEC resetting operation that
-/// clears pending wrap on hosts whose CUP handling leaves it set.
-pub const CURSOR_BACKWARD_1: &[u8] = b"\x1b[D";
+/// Canonical eager-wrap clearing sequence emitted immediately after a
+/// write into the terminal's final column: cursor-backward-one
+/// (`CSI D`), carriage return, then [`DECAWM_OFF`]. `CSI D` and CR are
+/// DEC resetting operations that clear pending wrap on hosts whose CUP
+/// handling leaves it set (CR is the legacy conhost path). This is the
+/// single definition every renderer and downstream test must use; do
+/// not hardcode the constituent bytes elsewhere.
+pub const EAGER_WRAP_CLEAR: &[u8] = b"\x1b[D\r\x1b[?7l";
 
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]

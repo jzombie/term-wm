@@ -5,7 +5,7 @@
 
 use std::io::{self, Write};
 
-use crate::{CURSOR_BACKWARD_1, DECAWM_OFF, DECAWM_ON, WrapPolicy};
+use crate::{DECAWM_OFF, DECAWM_ON, EAGER_WRAP_CLEAR, WrapPolicy};
 
 // Opens every paint: synchronized-output begin, cursor hidden, SGR reset.
 const FRAME_BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[0m";
@@ -265,14 +265,16 @@ fn render_row_bytes<G: FrameGrid + ?Sized>(
         // Eager-wrap hosts: clear any pending wrap left by printing into
         // the terminal's final column (see [`WrapPolicy::EagerClear`])
         // immediately, inside this row, before the next row paints. The
-        // next segment CUPs absolutely, so the backward step's cursor
-        // movement has no visible effect.
+        // next segment CUPs absolutely, so the backward step and carriage
+        // return have no visible effect. Both are DEC resetting
+        // operations; CR is also the legacy conhost path that resets
+        // its delayed-EOL-wrap flag on inbox builds whose CSI cursor
+        // movements do not.
         if clear_pending_after_last_column
             && render_cols == cols
             && col.saturating_add(width) >= render_cols
         {
-            scratch.extend_from_slice(CURSOR_BACKWARD_1);
-            scratch.extend_from_slice(DECAWM_OFF);
+            scratch.extend_from_slice(EAGER_WRAP_CLEAR);
         }
 
         col = col.saturating_add(width);
@@ -724,15 +726,15 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert_eq!(
             bytes
-                .windows(b"D\x1b[D\x1b[?7l".len())
-                .filter(|w| *w == b"D\x1b[D\x1b[?7l")
+                .windows(b"D\x1b[D\r\x1b[?7l".len())
+                .filter(|w| *w == b"D\x1b[D\r\x1b[?7l")
                 .count(),
             1,
             "row 0 final glyph must be followed by the clearing step: {text:?}"
         );
         let clear_pos = bytes
-            .windows(b"D\x1b[D\x1b[?7l".len())
-            .position(|w| w == b"D\x1b[D\x1b[?7l")
+            .windows(b"D\x1b[D\r\x1b[?7l".len())
+            .position(|w| w == b"D\x1b[D\r\x1b[?7l")
             .expect("clearing step after D");
         let row2_cup = bytes
             .windows(b"\x1b[2;1H".len())
@@ -745,8 +747,8 @@ mod tests {
         );
         assert!(
             bytes
-                .windows(b"H\x1b[D\x1b[?7l".len())
-                .any(|w| w == b"H\x1b[D\x1b[?7l"),
+                .windows(b"H\x1b[D\r\x1b[?7l".len())
+                .any(|w| w == b"H\x1b[D\r\x1b[?7l"),
             "row 1 final glyph must also clear pending wrap: {text:?}"
         );
         assert_eq!(writer.flush_count(), 1, "one frame, one flush");
@@ -774,6 +776,11 @@ mod tests {
         assert!(
             !bytes.windows(b"\x1b[D".len()).any(|w| w == b"\x1b[D"),
             "no final-column write, no backward step: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !bytes.contains(&b'\r'),
+            "no part of EAGER_WRAP_CLEAR may leak on narrower rows: {:?}",
             String::from_utf8_lossy(&bytes)
         );
     }

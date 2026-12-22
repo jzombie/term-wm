@@ -1630,19 +1630,21 @@ mod tests {
             WrapPolicy::EagerClear,
         )
         .expect("render");
+        let d_clear_seq: Vec<u8> =
+            [b"D".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
         assert_eq!(
             frame
-                .windows(b"D\x1b[D\x1b[?7l".len())
-                .filter(|w| *w == b"D\x1b[D\x1b[?7l")
+                .windows(d_clear_seq.len())
+                .filter(|w| *w == d_clear_seq.as_slice())
                 .count(),
             1,
             "row 0 final glyph must print once, immediately followed by the \
-             clearing backward step and DECAWM off: {:?}",
+             shared eager-wrap clearing sequence: {:?}",
             String::from_utf8_lossy(&frame)
         );
         let clear_pos = frame
-            .windows(b"D\x1b[D\x1b[?7l".len())
-            .position(|w| w == b"D\x1b[D\x1b[?7l")
+            .windows(d_clear_seq.len())
+            .position(|w| w == d_clear_seq.as_slice())
             .expect("clearing step after row 0 final glyph");
         let row2_cup = frame
             .windows(b"\x1b[2;1H".len())
@@ -1654,10 +1656,12 @@ mod tests {
             "pending wrap must clear before row 1 repositions and paints E: {:?}",
             String::from_utf8_lossy(&frame)
         );
+        let h_clear_seq: Vec<u8> =
+            [b"H".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
         assert!(
             frame
-                .windows(b"H\x1b[D\x1b[?7l".len())
-                .any(|w| w == b"H\x1b[D\x1b[?7l"),
+                .windows(h_clear_seq.len())
+                .any(|w| w == h_clear_seq.as_slice()),
             "row 1 final glyph must also clear pending wrap: {:?}",
             String::from_utf8_lossy(&frame)
         );
