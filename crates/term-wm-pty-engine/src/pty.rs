@@ -211,6 +211,18 @@ fn sanitize_child_environment_with_lc_ctype(command: &mut CommandBuilder, lc_cty
     }
 }
 
+/// Apply a grid size to `parser`. On a width change in the alternate
+/// screen, clear the grid: alt apps repaint on SIGWINCH, but
+/// diff-based repaints skip default-blank cells, so stale cells from
+/// the old width (a scrollbar column, say) would otherwise survive
+/// at their old positions. Main-screen grids keep their reflow.
+fn resize_parser_grid(parser: &mut term_wm_vt100::Parser, old_cols: u16, size: PtySize) {
+    parser.screen_mut().set_size(size.rows, size.cols);
+    if size.cols != old_cols && parser.screen().alternate_screen() {
+        parser.process(b"\x1b[2J");
+    }
+}
+
 impl Pty {
     pub fn spawn(command: CommandBuilder, size: PtySize) -> PtyResult<Self> {
         Self::spawn_with_scrollback(command, size, 0)
@@ -442,7 +454,7 @@ impl Pty {
         self.master
             .resize(size)
             .map_err(|err| wrap_err("resize", err))?;
-        guard.screen_mut().set_size(size.rows, size.cols);
+        resize_parser_grid(&mut guard, self.pty_size.cols, size);
         drop(guard);
         self.tracker.resize(size.rows);
         self.pty_size = size;
@@ -2321,6 +2333,138 @@ mod tests {
             before, after,
             "width shrink must not lose scrollback content"
         );
+    }
+
+    #[test]
+    fn resize_parser_grid_clears_alt_screen_on_width_change() {
+        // Alt-screen apps repaint on SIGWINCH but diff-based repaints
+        // skip default-blank cells, so a styled cell from the old
+        // width (a scrollbar column, say) would survive the resize
+        // and tear. The helper must clear the alt grid on a width
+        // change so the repaint starts clean.
+        let mut parser = term_wm_vt100::Parser::new(24, 80, 0);
+        parser.process(b"\x1b[?1049h\x1b[41m\x1b[1;79H#\x1b[1;80H\xe2\x96\x88");
+        assert!(parser.screen().alternate_screen());
+        assert_eq!(parser.screen().cell(0, 79).expect("cell").contents(), "█");
+
+        resize_parser_grid(
+            &mut parser,
+            80,
+            PtySize {
+                rows: 24,
+                cols: 79,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        );
+
+        for c in 0..79 {
+            let cell = parser.screen().cell(0, c).expect("cell");
+            assert!(
+                cell.contents().is_empty() || cell.contents() == " ",
+                "alt grid cell (0,{c}) must be cleared after width change, got {:?}",
+                cell.contents()
+            );
+        }
+
+        // A diff-style repaint at the new last column lands cleanly.
+        parser.process(b"\x1b[1;79H\xe2\x96\x88");
+        assert_eq!(parser.screen().cell(0, 78).expect("cell").contents(), "█");
+        assert_eq!(parser.screen().cell(0, 77).expect("cell").contents(), "");
+    }
+
+    #[test]
+    fn resize_parser_grid_keeps_alt_screen_on_height_only_change() {
+        // Height-only resizes must not blank alt apps that layout
+        // against the current width.
+        let mut parser = term_wm_vt100::Parser::new(24, 80, 0);
+        parser.process(b"\x1b[?1049h\x1b[1;80H\xe2\x96\x88");
+
+        resize_parser_grid(
+            &mut parser,
+            80,
+            PtySize {
+                rows: 20,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        );
+
+        assert_eq!(parser.screen().cell(0, 79).expect("cell").contents(), "█");
+    }
+
+    #[test]
+    fn resize_parser_grid_preserves_main_screen_reflow() {
+        // Main-screen width changes keep shell scrollback reflow:
+        // text written at the old width must survive the helper.
+        let mut parser = term_wm_vt100::Parser::new(24, 80, 2000);
+        let long_line = "x".repeat(100);
+        // 5 lines wrap to 15 rows at 40 cols, staying on the visible
+        // screen so contents() counts stay comparable.
+        for i in 0..5 {
+            parser.process(format!("line {i}: {long_line}\r\n").as_bytes());
+        }
+        let before = parser
+            .screen()
+            .contents()
+            .chars()
+            .filter(|c| *c == 'x')
+            .count();
+
+        resize_parser_grid(
+            &mut parser,
+            80,
+            PtySize {
+                rows: 24,
+                cols: 40,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        );
+
+        let after = parser
+            .screen()
+            .contents()
+            .chars()
+            .filter(|c| *c == 'x')
+            .count();
+        assert_eq!(before, after, "main-screen reflow must preserve content");
+    }
+
+    #[test]
+    fn parser_autowrap_flows_full_width_row_into_next_row() {
+        // edit-style stream: consecutive full-width rows with no CUP
+        // between them, relying on autowrap at the right margin. The
+        // first char of row 1 must land at (1, 0), never at (0, cols-1).
+        let mut parser = term_wm_vt100::Parser::new(4, 10, 0);
+        parser.process(b"0123456789");
+        parser.process(b"1       ");
+        assert_eq!(parser.screen().cell(0, 9).expect("cell").contents(), "9");
+        assert_eq!(parser.screen().cell(1, 0).expect("cell").contents(), "1");
+    }
+
+    #[test]
+    fn parser_cup_after_pending_wrap_clears_wrap_state() {
+        // CUP immediately after printing into the last column must
+        // reposition cleanly (pending wrap cleared), not displace
+        // the next char onto the previous row's last cell.
+        let mut parser = term_wm_vt100::Parser::new(4, 10, 0);
+        parser.process(b"0123456789\x1b[2;1H1");
+        assert_eq!(parser.screen().cell(0, 9).expect("cell").contents(), "9");
+        assert_eq!(parser.screen().cell(1, 0).expect("cell").contents(), "1");
+    }
+
+    #[test]
+    fn parser_el0_at_pending_wrap_keeps_last_cell() {
+        // EL0 (ESC[K]) in pending-wrap state (cursor conceptually past
+        // the last column) erases the margin cell but retains pending
+        // wrap, so the next char flows to (1, 0) instead of
+        // overwriting the margin cell (vt100-owned semantics).
+        let mut parser = term_wm_vt100::Parser::new(4, 10, 0);
+        parser.process(b"0123456789\x1b[K1");
+        assert_eq!(parser.screen().cell(0, 9).expect("cell").contents(), "");
+        assert_eq!(parser.screen().cell(1, 0).expect("cell").contents(), "1");
     }
 
     #[test]

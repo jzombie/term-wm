@@ -255,6 +255,12 @@ tokio = { workspace = true }
 [lints]
 workspace = true
 
+# Local development patch: use the sibling term-wm-vt100 checkout
+# (merge-upstream branch) instead of the published patch7 from crates.io.
+# Remove before publishing patch8 and bumping the version requirement.
+[patch.crates-io]
+term-wm-vt100 = { path = "../term-wm-vt100" }
+
 [profile.release]
 lto = true
 codegen-units = 1

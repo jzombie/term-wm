@@ -6,7 +6,7 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use crate::{DECAWM_OFF, DECAWM_ON, WrapPolicy};
+use crate::WrapPolicy;
 
 // Opens every paint: synchronized-output begin, cursor hidden, SGR reset.
 const FRAME_BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[0m";
@@ -365,112 +365,36 @@ fn render_row_bytes<G: FrameGrid + ?Sized>(
     Ok(())
 }
 
-/// Append cursor restoration with DECAWM pending-wrap reconstruction
-/// (issue #115). `cursor_position()` is 0-based while CUP is 1-based. The
-/// source grid latches pending-wrap only when the cursor reaches the grid
-/// width (with DECAWM off the cursor clamps to the margin instead), so
-/// reconstruction requires a genuine latch (cur_col >= grid cols) at full
-/// width (render_cols == grid cols): a cursor parked inside a
-/// truncated-away region is an ordinary position, not a latch. Every CUP
-/// clears the latch in the receiver, so the latch is rebuilt by printing
-/// into the final column with DECAWM on. SGR resets are non-motion
-/// sequences and preserve the latch. DECAWM mode itself persists across
-/// CUP, so the single ?7h below covers the reconstruction too. Callers
-/// pass `reconstruct_pending_wrap: false` under [`WrapPolicy::EagerMargin`].
-#[allow(clippy::too_many_arguments)]
+/// Append cursor restoration. `cursor_position()` is 0-based while
+/// CUP is 1-based. Pending-wrap latching is owned by the receiving
+/// parser (vt100), not reconstructed here: the cursor is CUPped to
+/// its clamped position (last painted column under EagerMargin).
 fn append_cursor_trailer<G: FrameGrid + ?Sized>(
     buf: &mut Vec<u8>,
     grid: &G,
-    inner_cols: u16,
-    render_rows: u16,
     render_cols: u16,
     rows: u16,
     cols: u16,
-    reconstruct_pending_wrap: bool,
     eager_margin: bool,
 ) -> io::Result<()> {
-    buf.extend_from_slice(DECAWM_ON);
     buf.extend_from_slice(SGR_RESET);
     let (cur_row, cur_col) = grid.cursor_position();
-    // Skip pending-wrap reconstruction on eager-wrap hosts to avoid wrapping/scrolling.
-    if reconstruct_pending_wrap
-        && cur_col >= inner_cols
-        && render_cols == inner_cols
-        && render_cols > 0
-        && cur_row < render_rows
-    {
-        // Pending wrap: address the final column (1-based column == width),
-        // then re-emit the boundary cell so the receiver latches
-        // pending-wrap exactly like the source. When a double-width
-        // character touches the margin, the glyph lives in the preceding
-        // cell while the boundary cell is an empty continuation: re-emit
-        // from the glyph cell, since printing a space over the continuation
-        // would destroy the character. A genuinely blank boundary still
-        // needs a printable byte to advance the state machine, so only then
-        // fall back to a space.
-        let boundary_col = render_cols.saturating_sub(1);
-        let boundary = grid.cell(cur_row, boundary_col);
-        let wide_start = if boundary_col > 0 {
-            grid.cell(cur_row, boundary_col.saturating_sub(1))
-        } else {
-            None
-        };
-        let reemit_wide = matches!(
-            (&boundary, &wide_start),
-            (Some(boundary), Some(prev))
-                if boundary.symbol.is_empty() && prev.width == 2
-        );
-        // emit_col is the 0-based column to position at; the CUP below
-        // adds one for 1-based ANSI addressing, so the normal case lands
-        // on 1-based render_cols (the final column) and the wide case on
-        // 1-based render_cols - 1 (the glyph start cell).
-        let (emit_col, emit_cell) = if reemit_wide {
-            (boundary_col.saturating_sub(1), wide_start)
-        } else {
-            (boundary_col, boundary)
-        };
-        write!(
-            buf,
-            "\x1b[{};{}H",
-            cur_row.saturating_add(1),
-            emit_col.saturating_add(1)
-        )?;
-        let style = emit_cell
-            .as_ref()
-            .map_or(FrameStyle::default(), |cell| cell.style);
-        if style != FrameStyle::default() {
-            apply_sgr(buf, &style)?;
-        }
-        match emit_cell {
-            Some(cell) if !cell.symbol.is_empty() => {
-                buf.extend_from_slice(cell.symbol.as_bytes());
-            }
-            _ => {
-                buf.push(b' ');
-            }
-        }
-        // Terminate the re-emitted rendition: without this reset the
-        // boundary cell attributes leak into all subsequent output, which is
-        // the full-window color bleed from issue #115.
-        buf.extend_from_slice(SGR_RESET);
+    let cup_row = cur_row.min(rows.saturating_sub(1));
+    // EagerMargin leaves the final column blank, so the cursor
+    // clamps to the last painted column instead of parking in the
+    // erased margin.
+    let cup_limit = if eager_margin {
+        render_cols.saturating_sub(1)
     } else {
-        let cup_row = cur_row.min(rows.saturating_sub(1));
-        // EagerMargin leaves the final column blank, so the cursor
-        // clamps to the last painted column instead of parking in the
-        // erased margin.
-        let cup_limit = if eager_margin {
-            render_cols.saturating_sub(1)
-        } else {
-            cols.saturating_sub(1)
-        };
-        let cup_col = cur_col.min(cup_limit);
-        write!(
-            buf,
-            "\x1b[{};{}H",
-            cup_row.saturating_add(1),
-            cup_col.saturating_add(1)
-        )?;
-    }
+        cols.saturating_sub(1)
+    };
+    let cup_col = cur_col.min(cup_limit);
+    write!(
+        buf,
+        "\x1b[{};{}H",
+        cup_row.saturating_add(1),
+        cup_col.saturating_add(1)
+    )?;
     Ok(())
 }
 
@@ -483,8 +407,9 @@ fn append_cursor_trailer<G: FrameGrid + ?Sized>(
 /// grid was unchanged and nothing was emitted (idle ticks cost zero wire
 /// bytes). Geometry changes and `clear_display` repaint fully through the
 /// same unified path. Every paint closes with a global SGR reset so no row
-/// can leak styling onto the terminal (issue #400); margin, pending-wrap,
-/// wide-char and truncation rules follow issue #115 as before. The whole
+/// can leak styling onto the terminal (issue #400); margin, wide-char
+/// and truncation rules follow issue #115 as before (pending-wrap
+/// latching is owned by the receiving parser, vt100). The whole
 /// frame commits with a single `flush()`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame<W: Write + ?Sized, G: FrameGrid + ?Sized>(
@@ -523,7 +448,6 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     policy: WrapPolicy,
     now: Instant,
 ) -> io::Result<bool> {
-    let reconstruct_pending_wrap = matches!(policy, WrapPolicy::Lazy);
     let eager_margin = matches!(policy, WrapPolicy::EagerMargin);
 
     // Truncate the inner grid to the target viewport (issue #115): when a
@@ -618,17 +542,13 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     if clear_display {
         cache.frame_buf.extend_from_slice(CLEAR_DISPLAY_SEQ);
     }
-    cache.frame_buf.extend_from_slice(DECAWM_OFF);
     cache.frame_buf.extend_from_slice(&cache.segments);
     append_cursor_trailer(
         &mut cache.frame_buf,
         grid,
-        inner_cols,
-        render_rows,
         render_cols,
         rows,
         cols,
-        reconstruct_pending_wrap,
         eager_margin,
     )?;
     if grid.hide_cursor() {
@@ -1161,9 +1081,10 @@ mod tests {
     }
 
     #[test]
-    fn lazy_policy_reconstructs_pending_wrap_without_clearing() {
-        // Cursor latched at col == cols: the trailer re-prints the
-        // boundary cell; no CUB clearing sequence is emitted.
+    fn lazy_policy_cursor_clamps_to_final_column_without_clearing() {
+        // Cursor latched at col == cols: the trailer CUPs to the final
+        // column (vt100 owns pending-wrap latching); no CUB clearing
+        // sequence and no DECAWM toggling is emitted.
         let grid = grid(&["ABCD"], (0, 4));
         let mut writer = CountingWriter::default();
         let mut cache = FrameCache::new();
@@ -1185,7 +1106,12 @@ mod tests {
         );
         assert!(
             bytes.windows(b"\x1b[1;4H".len()).any(|w| w == b"\x1b[1;4H"),
-            "trailer must CUP to the final column to rebuild the latch: {:?}",
+            "trailer must CUP to the final column: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !bytes.windows(b"\x1b[?7".len()).any(|w| w == b"\x1b[?7"),
+            "serializer must not toggle DECAWM (vt100/lifecycle own it): {:?}",
             String::from_utf8_lossy(&bytes)
         );
     }
