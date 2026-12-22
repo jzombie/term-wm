@@ -76,8 +76,11 @@ pub use frame::{FrameCache, FrameCell, FrameColor, FrameGrid, FrameStyle, render
 /// behaviors are mutually exclusive by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WrapPolicy {
-    /// Lazy-wrap hosts: rebuild the receiver's pending-wrap latch by
-    /// re-printing the boundary cell when the cursor sits at the margin.
+    /// Full-width hosts: paint every column including the final one.
+    /// Pending-wrap latching is owned by the receiving parser (vt100);
+    /// the frame serializer only CUPs the cursor to its clamped
+    /// position, trusting the lifecycle DECAWM-off on the host to keep
+    /// the final column from wrapping.
     Lazy,
     /// Eager-wrap / classic-conhost hosts: never print into the
     /// terminal's final column (paint at most `cols - 1` columns and
@@ -91,14 +94,13 @@ pub enum WrapPolicy {
 }
 
 impl WrapPolicy {
-    /// Policy for the compiled target OS: Windows hosts get the
-    /// eager-wrap treatment, all others lazy-wrap reconstruction.
+    /// Production policy on every host: full physical width. The
+    /// one-column `EagerMargin` reserve inset the frame on Windows;
+    /// with vt100 owning pending-wrap (including EL0 at the margin)
+    /// and the lifecycle holding DECAWM off, the final column paints
+    /// safely. `EagerMargin` remains for explicit opt-in hosts.
     pub const fn production() -> Self {
-        if cfg!(windows) {
-            Self::EagerMargin
-        } else {
-            Self::Lazy
-        }
+        Self::Lazy
     }
 
     /// Columns a layout or PTY may occupy on a `cols`-wide terminal.
@@ -136,5 +138,9 @@ mod tests {
         assert_eq!(WrapPolicy::EagerMargin.usable_cols(0), 0);
         assert_eq!(WrapPolicy::EagerMargin.usable_cols(1), 0);
         assert_eq!(WrapPolicy::EagerMargin.usable_cols(80), 79);
+        // Production never reserves a margin column on any platform:
+        // the frame must reach the final physical column.
+        assert_eq!(WrapPolicy::production(), WrapPolicy::Lazy);
+        assert_eq!(WrapPolicy::production().usable_cols(80), 80);
     }
 }

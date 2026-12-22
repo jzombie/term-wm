@@ -1034,8 +1034,9 @@ impl FrameGrid for ScreenGrid<'_> {
 /// screen was unchanged and nothing was emitted (idle ticks cost zero wire
 /// bytes). Geometry changes and `clear_display` repaint fully through the
 /// same unified path. Every paint closes with a global SGR reset so no row
-/// can leak styling onto the terminal (issue #400); margin, pending-wrap,
-/// wide-char and truncation rules follow issue #115 as before. Emission goes
+/// can leak styling onto the terminal (issue #400); margin, wide-char
+/// and truncation rules follow issue #115 as before (pending-wrap is
+/// owned by the receiving parser, not reconstructed here). Emission goes
 /// through the shared serializer in `term-wm-render`, so the wrap policy
 /// behaves identically on the headed and headless paths.
 pub fn render_frame(
@@ -1515,8 +1516,9 @@ mod tests {
 
     // ── issue #115 round-trip tests ─────────────────────────────────────
     // A rendered frame re-fed into a fresh outer parser must reproduce the
-    // inner grid: colors stay cell-local, the pending-wrap latch survives,
-    // and narrower targets truncate instead of clamping into the margin.
+    // inner grid: colors stay cell-local, the cursor clamps to the final
+    // column (no pending-wrap latch reconstruction), and narrower targets
+    // truncate instead of clamping into the margin.
 
     /// Feed an inner screen through `render_frame` into a fresh outer parser.
     fn round_trip(
@@ -1595,8 +1597,10 @@ mod tests {
     }
 
     #[test]
-    fn render_frame_round_trip_reconstructs_pending_wrap() {
+    fn render_frame_round_trip_clamps_cursor_to_final_column() {
         // Filling the row leaves the inner cursor pending at col == cols.
+        // The serializer does not reconstruct that latch (vt100 owns it):
+        // the outer cursor clamps to the final column via CUP.
         let mut inner = term_wm_vt100::Parser::new(1, 4, 0);
         inner.process(b"ABCD");
         assert_eq!(inner.screen().cursor_position(), (0, 4));
@@ -1616,10 +1620,20 @@ mod tests {
         outer.process(&frame);
         assert_eq!(
             outer.screen().cursor_position(),
-            (0, 4),
-            "outer parser must latch pending-wrap like the inner one",
+            (0, 3),
+            "outer cursor must clamp to the final column, not latch pending wrap",
         );
         assert_eq!(outer.screen().contents(), "ABCD");
+        assert!(
+            frame.contains(&b'D'),
+            "final column glyph must print at full width: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        assert!(
+            !frame.windows(b"\x1b[?7".len()).any(|w| w == b"\x1b[?7"),
+            "serializer must not toggle DECAWM: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
     }
 
     #[test]
@@ -2389,8 +2403,7 @@ mod snapshot_tests {
         let (rows, cols) = screen.size();
         let mut out = Vec::new();
         // Fresh cache per capture with the lazy policy forced so snapshot
-        // bytes stay platform-independent (production picks the policy
-        // per-OS via `WrapPolicy::production`).
+        // bytes stay platform-independent.
         let mut cache = RenderCache::new();
         render_frame_with_options(
             &mut out,

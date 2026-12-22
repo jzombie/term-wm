@@ -507,15 +507,18 @@ mod tests {
     }
 
     #[test]
-    fn draw_reasserts_decawm_off() {
+    fn draw_does_not_toggle_decawm() {
+        // DECAWM is owned by the vt100 parser and the enter/exit
+        // lifecycle (enter writes ?7l once); per-frame painting must
+        // not toggle it.
         let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
         rt.enter().expect("enter must succeed");
         writer.clear();
         rt.draw(|_| {}).expect("draw must succeed");
         let bytes = writer.bytes();
         assert!(
-            bytes.windows(b"\x1b[?7l".len()).any(|w| w == b"\x1b[?7l"),
-            "draw() must re-assert \\x1b[?7l at frame start. \
+            !bytes.windows(b"\x1b[?7".len()).any(|w| w == b"\x1b[?7"),
+            "draw() must not toggle DECAWM (lifecycle owns it). \
              Captured bytes: {:?}",
             String::from_utf8_lossy(&bytes)
         );
