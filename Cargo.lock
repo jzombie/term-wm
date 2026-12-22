@@ -4144,9 +4144,9 @@ dependencies = [
 
 [[package]]
 name = "term-wm-vt100"
-version = "0.18.1"
+version = "0.18.1-patch.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4224e023e1d961a5458c0b46bd5f6977afc461637b6f22a84e7c60fd4a03e162"
+checksum = "57b6bad3a07b798447444c3984ceffc1e11748b6433af8eabc9dacc956bd7b88"
 dependencies = [
  "itoa",
  "unicode-width",
@@ -5128,7 +5128,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "term-wm-vt100"
-version = "0.18.1-patch.1"
