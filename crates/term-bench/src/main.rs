@@ -1,6 +1,6 @@
 #![doc = include_str!("../README.md")]
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
@@ -22,6 +22,11 @@ use ratatui::{
 };
 
 const GLYPHS: [&str; 10] = [".", ",", ":", "-", ";", "+", "*", "x", "#", "@"];
+
+// DECAWM off/on, re-asserted per frame: eager last-column wrap on Windows
+// console/ConPTY would corrupt full-width rows.
+const DECAWM_OFF: &[u8] = b"\x1b[?7l";
+const DECAWM_ON: &[u8] = b"\x1b[?7h";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -85,32 +90,53 @@ fn main() -> io::Result<()> {
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
 
     terminal::enable_raw_mode()?;
+    let mut guard = BenchTerminalGuard { armed: true };
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        cursor::Hide
-    )?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    stdout.write_all(DECAWM_OFF)?;
+    stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.hide_cursor()?;
 
     let bench_result = run_benchmark(&mut terminal, &config);
-
-    terminal.show_cursor()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        cursor::Show
-    )?;
-    terminal::disable_raw_mode()?;
+    // Sync ratatui's cursor tracking and drop the Terminal here so its Drop
+    // cannot append a cursor-show sequence after the report printed below.
+    let _ = terminal.show_cursor();
+    drop(terminal);
+    guard.restore();
 
     let stats = bench_result?;
     println!("{}", stats.final_report(&config));
 
     Ok(())
+}
+
+/// Restores the host terminal on drop (or explicit `restore()`), so an early
+/// `?` or panic cannot strand raw mode, the alternate screen, or DECAWM off.
+struct BenchTerminalGuard {
+    armed: bool,
+}
+
+impl BenchTerminalGuard {
+    fn restore(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, DisableMouseCapture);
+        let _ = crossterm::queue!(stdout, LeaveAlternateScreen, cursor::Show);
+        let _ = stdout.write_all(DECAWM_ON);
+        let _ = stdout.flush();
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+impl Drop for BenchTerminalGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
 }
 
 type BenchTerminal = Terminal<CrosstermBackend<Stdout>>;
@@ -124,6 +150,7 @@ fn run_benchmark(terminal: &mut BenchTerminal, config: &BenchConfig) -> io::Resu
     loop {
         let frame_start = Instant::now();
         let mut cells_drawn: u64 = 0;
+        terminal.backend_mut().write_all(DECAWM_OFF)?;
         terminal.draw(|frame| {
             cells_drawn = draw_frame(frame, tick, &stats, &mut noise, config);
         })?;

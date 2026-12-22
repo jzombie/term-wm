@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, frame content no longer wraps to the opposite side of the terminal when a row touches the last column.
+
 ### Changed
 
 - Builds now fail instead of silently using a dependency version yanked by its publisher, and `pin-project-lite` was updated from 0.2.17 to 0.2.19 off its yanked release.
