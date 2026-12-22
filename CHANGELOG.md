@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Changed
+
+- Builds now fail instead of silently using a dependency version yanked by its publisher, and `pin-project-lite` was updated from 0.2.17 to 0.2.19 off its yanked release.
+
 ## [0.10.24-alpha] - 2026-12-21
 
 ### Fixed
