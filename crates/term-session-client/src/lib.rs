@@ -1630,8 +1630,7 @@ mod tests {
             WrapPolicy::EagerClear,
         )
         .expect("render");
-        let d_clear_seq: Vec<u8> =
-            [b"D".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
+        let d_clear_seq: Vec<u8> = [b"D".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
         assert_eq!(
             frame
                 .windows(d_clear_seq.len())
@@ -1656,8 +1655,7 @@ mod tests {
             "pending wrap must clear before row 1 repositions and paints E: {:?}",
             String::from_utf8_lossy(&frame)
         );
-        let h_clear_seq: Vec<u8> =
-            [b"H".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
+        let h_clear_seq: Vec<u8> = [b"H".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
         assert!(
             frame
                 .windows(h_clear_seq.len())
