@@ -163,7 +163,7 @@ term-wm-sys-ui-components = { path = "crates/term-wm-sys-ui-components", version
 term-wm-ui-components = { path = "crates/term-wm-ui-components", version = "0.10.25-alpha" }
 term-wm-ui-facade = { path = "crates/term-wm-ui-facade", version = "0.10.25-alpha" }
 term-wm-view = { path = "crates/term-wm-view", version = "0.10.25-alpha" }
-term-wm-vt100 = "0.16.2-patch7"
+term-wm-vt100 = "0.18.1"
 textwrap = "0.16.2"
 thiserror = "2.0.18"
 tokio = { version = "1.52.3", features = ["full"] }
@@ -254,12 +254,6 @@ tokio = { workspace = true }
 
 [lints]
 workspace = true
-
-# Local development patch: use the sibling term-wm-vt100 checkout
-# (merge-upstream branch) instead of the published patch7 from crates.io.
-# Remove before publishing patch8 and bumping the version requirement.
-[patch.crates-io]
-term-wm-vt100 = { path = "../term-wm-vt100" }
 
 [profile.release]
 lto = true
