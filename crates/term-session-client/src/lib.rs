@@ -91,14 +91,26 @@ const BRACKETED_PASTE_OVERHEAD: usize = 12;
 const MIN_TERM_COLS: u16 = 2;
 const MIN_TERM_ROWS: u16 = 2;
 
-/// PTY/parser width for a physical terminal width: the wrap policy's
-/// usable width (one column narrower under EagerMargin, so in-session
-/// applications lay out for exactly the painted columns), clamped to
-/// the minimum grid. The renderer still targets the physical width.
-fn session_usable_cols(physical_cols: u16) -> u16 {
-    WrapPolicy::production()
-        .usable_cols(physical_cols)
-        .max(MIN_TERM_COLS)
+/// Who reserves the final-column margin inside a session PTY.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionMarginMode {
+    /// Child applies `WrapPolicy` itself (nested term-wm): keep the
+    /// PTY at physical width so inner and outer margins align on the
+    /// same column instead of stacking.
+    ChildReservesMargin,
+    /// Child is unmargined (shell/TUI): size the PTY to the policy's
+    /// usable width so no column the child paints is erased.
+    ClientReservesMargin,
+}
+
+/// PTY column count for a host terminal of `physical_cols` under
+/// `policy` and margin `mode`, clamped to the minimum grid.
+fn pty_cols_for_host(physical_cols: u16, policy: WrapPolicy, mode: SessionMarginMode) -> u16 {
+    let cols = match mode {
+        SessionMarginMode::ChildReservesMargin => physical_cols,
+        SessionMarginMode::ClientReservesMargin => policy.usable_cols(physical_cols),
+    };
+    cols.max(MIN_TERM_COLS)
 }
 
 /// Heuristic seed geometry when the terminal size cannot be queried (headless
@@ -340,6 +352,27 @@ pub fn run_session(
     allow_nested: bool,
     app_name: &str,
 ) -> io::Result<Option<String>> {
+    run_session_with_margin_mode(
+        socket_path,
+        channel,
+        cmd,
+        allow_nested,
+        app_name,
+        SessionMarginMode::ClientReservesMargin,
+    )
+}
+
+/// [`run_session`] with an explicit [`SessionMarginMode`]: nested
+/// term-wm hosts pass `ChildReservesMargin` from `internal_session`;
+/// arbitrary-command callers keep the `ClientReservesMargin` default.
+pub fn run_session_with_margin_mode(
+    socket_path: &str,
+    channel: &str,
+    cmd: &[String],
+    allow_nested: bool,
+    app_name: &str,
+    margin_mode: SessionMarginMode,
+) -> io::Result<Option<String>> {
     // Reject "session inception": a client started inside an already-active
     // term-session environment (detected via the marker the daemon injects into
     // every spawned PTY child). Inception is blocked only when the target socket
@@ -448,7 +481,10 @@ pub fn run_session(
         Ok((c, r)) => (c.max(MIN_TERM_COLS), r.max(MIN_TERM_ROWS)),
         Err(_) => (FALLBACK_TERM_COLS, FALLBACK_TERM_ROWS),
     };
-    let session_cols = session_usable_cols(term_cols);
+    // PTY width follows the margin mode: physical for a self-margined
+    // nested term-wm (margins align), usable width for unmargined
+    // shells/TUIs (nothing they paint is erased).
+    let session_cols = pty_cols_for_host(term_cols, WrapPolicy::production(), margin_mode);
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "unknown".to_string());
@@ -693,8 +729,8 @@ pub fn run_session(
     // returning (or rebinding to another channel) drops it, so the next
     // attach repaints fully.
     let mut render_cache = RenderCache::new();
-    // Physical target width for the serializer (parser/PTY geometry is
-    // usable width); updated on local resize events.
+    // Physical target width for the serializer; updated on local
+    // resize events.
     let mut local_cols = term_cols;
     {
         let parser = pane.shared_parser();
@@ -872,8 +908,8 @@ pub fn run_session(
                 Event::Resize(w, h) => {
                     local_cols = w.max(MIN_TERM_COLS);
                     let size = PtySize {
-                        rows: h,
-                        cols: session_usable_cols(w),
+                        rows: h.max(MIN_TERM_ROWS),
+                        cols: pty_cols_for_host(w, WrapPolicy::production(), margin_mode),
                         pixel_width: 0,
                         pixel_height: 0,
                     };
@@ -1584,6 +1620,66 @@ mod tests {
             "outer parser must latch pending-wrap like the inner one",
         );
         assert_eq!(outer.screen().contents(), "ABCD");
+    }
+
+    #[test]
+    fn pty_cols_for_host_maps_both_margin_modes() {
+        // Lazy hosts never subtract, in either mode.
+        assert_eq!(
+            pty_cols_for_host(80, WrapPolicy::Lazy, SessionMarginMode::ChildReservesMargin),
+            80
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                80,
+                WrapPolicy::Lazy,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            80
+        );
+        // Child-reserved (nested term-wm): physical width, margins align.
+        assert_eq!(
+            pty_cols_for_host(
+                80,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ChildReservesMargin
+            ),
+            80
+        );
+        // Client-reserved (raw shell/TUI): usable width, clamped to the
+        // minimum grid at degenerate sizes.
+        assert_eq!(
+            pty_cols_for_host(
+                80,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            79
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                2,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            2
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                1,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            2
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                1,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ChildReservesMargin
+            ),
+            2
+        );
     }
 
     #[test]

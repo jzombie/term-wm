@@ -170,10 +170,8 @@ impl<W: Write> ConsoleRenderTarget<W> {
         }
     }
 
-    /// Layout area at the policy's usable width, so borders, chrome,
-    /// and hitboxes align with the columns actually painted. A
-    /// 1-column terminal still lays out 1 column (the serializer
-    /// blanks it); only a 0-column report stays 0.
+    /// Layout area at the policy's usable width. A 1-column terminal
+    /// still lays out 1 column; the serializer blanks it.
     fn usable_area(&self, physical: (u16, u16)) -> Rect {
         let (width, height) = physical;
         let usable = self.wrap_policy.usable_cols(width);

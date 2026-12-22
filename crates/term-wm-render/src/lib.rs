@@ -101,13 +101,10 @@ impl WrapPolicy {
         }
     }
 
-    /// Columns layout and PTY sizing may occupy on a terminal of
-    /// physical width `cols`. Upstream producers size buffers, panes,
-    /// and PTYs to this width so nothing interactive lands in the
-    /// final column the serializer leaves blank; the serializer
-    /// itself still receives the physical width so it can erase that
-    /// column. A 1-column terminal yields 0 under [`Self::EagerMargin`]
-    /// (nothing can paint without entering pending wrap).
+    /// Columns a layout or PTY may occupy on a `cols`-wide terminal.
+    /// Leaf buffers and PTYs for unmargined programs use this width.
+    /// A PTY hosting a renderer that already applies it uses physical
+    /// `cols`, so the margins coincide instead of stacking.
     pub const fn usable_cols(self, cols: u16) -> u16 {
         match self {
             Self::Lazy => cols,
