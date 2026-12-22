@@ -4,6 +4,7 @@
 //! handling lives here exactly once, driven by [`WrapPolicy`].
 
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use crate::{DECAWM_OFF, DECAWM_ON, EAGER_WRAP_CLEAR, WrapPolicy};
 
@@ -23,6 +24,9 @@ const CURSOR_SHOW_SEQ: &[u8] = b"\x1b[?25h";
 const FRAME_END: &[u8] = b"\x1b[0m\x1b[?2026l";
 // Frame buffer capacity reserve per cell (covers SGR/CUP overhead).
 const RENDER_BUF_CELL_MULTIPLIER: usize = 3;
+// Quiet period after the last committed paint before an idle settle
+// repair may repaint (see `FrameCache::prepare_idle_settle`).
+const SETTLE_QUIET: Duration = Duration::from_millis(100);
 
 /// Normalized cell color, independent of the source grid's color type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +100,14 @@ pub struct FrameCache {
     /// Cursor position and visibility at the last paint; part of the diff key
     /// so cursor-only movement emits a minimal paint.
     last_cursor: ((u16, u16), bool),
+    /// A non-settle paint committed under `EagerClear` since the last
+    /// settle repair (or `reset`); arms `prepare_idle_settle`.
+    dirty_since_settle: bool,
+    /// The next committed paint is a settle repair: it must not re-arm
+    /// `dirty_since_settle`.
+    settling: bool,
+    /// When the last paint committed; gates settle repair on quiet.
+    last_paint_at: Option<Instant>,
 }
 
 impl FrameCache {
@@ -110,6 +122,9 @@ impl FrameCache {
             segments: Vec::new(),
             frame_buf: Vec::new(),
             last_cursor: ((0, 0), false),
+            dirty_since_settle: false,
+            settling: false,
+            last_paint_at: None,
         }
     }
 
@@ -126,6 +141,52 @@ impl FrameCache {
         self.segments.clear();
         self.frame_buf.clear();
         self.last_cursor = ((0, 0), false);
+        self.dirty_since_settle = false;
+        self.settling = false;
+        self.last_paint_at = None;
+    }
+
+    /// Arm a one-shot settle repair when output has gone quiet.
+    ///
+    /// Eager-clear hosts only: a paint that landed mid-frame during a
+    /// repaint flood can leave a row displaced on the host while the
+    /// snapshot is correct, and the diff would then suppress its repair
+    /// indefinitely. When at least [`SETTLE_QUIET`] elapsed since the
+    /// last committed EagerClear paint, forget the snapshot and mark
+    /// the next paint as the settle repair (which does not re-arm).
+    /// Returns `false` unconditionally for [`WrapPolicy::Lazy`] and
+    /// whenever nothing is pending or output is still active, so idle
+    /// ticks on lazy/SSH paths emit zero bytes. Callers invoke this on
+    /// their idle cadence (headless tick, headed idle tick via
+    /// `RenderTarget::settle_idle`); the quiet gate makes frequent
+    /// calls harmless no-ops.
+    pub fn prepare_idle_settle(&mut self, policy: WrapPolicy, now: Instant) -> bool {
+        if !matches!(policy, WrapPolicy::EagerClear) || !self.dirty_since_settle {
+            return false;
+        }
+        let quiet = self
+            .last_paint_at
+            .is_some_and(|at| now.duration_since(at) >= SETTLE_QUIET);
+        if !quiet {
+            return false;
+        }
+        self.reset();
+        self.settling = true;
+        true
+    }
+
+    /// Remaining quiet time before a pending settle repair may run, or
+    /// `None` when no repair is armed (Lazy policy, disarmed cache, or
+    /// no committed paint yet). Event loops fold this into their poll
+    /// timeout so they wake when the quiet window expires instead of
+    /// sleeping past it.
+    pub fn time_until_settle(&self, policy: WrapPolicy, now: Instant) -> Option<Duration> {
+        if !matches!(policy, WrapPolicy::EagerClear) || !self.dirty_since_settle {
+            return None;
+        }
+        let at = self.last_paint_at?;
+        let elapsed = now.checked_duration_since(at).unwrap_or_default();
+        Some(SETTLE_QUIET.saturating_sub(elapsed))
     }
 
     /// Reset the snapshot for a `rows`-tall viewport. Explicitly `clear()`s
@@ -432,6 +493,33 @@ pub fn render_frame<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     cache: &mut FrameCache,
     policy: WrapPolicy,
 ) -> io::Result<bool> {
+    render_frame_at(
+        out,
+        grid,
+        rows,
+        cols,
+        clear_display,
+        cache,
+        policy,
+        Instant::now(),
+    )
+}
+
+/// [`render_frame`] with an explicit commit timestamp. The timestamp
+/// stamps the settle-repair quiet window (`last_paint_at`); production
+/// callers use [`render_frame`], tests pass a fixed instant so the
+/// settle state machine is scheduling-independent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
+    out: &mut W,
+    grid: &G,
+    rows: u16,
+    cols: u16,
+    clear_display: bool,
+    cache: &mut FrameCache,
+    policy: WrapPolicy,
+    now: Instant,
+) -> io::Result<bool> {
     let reconstruct_pending_wrap = matches!(policy, WrapPolicy::Lazy);
     let clear_pending_after_last_column = matches!(policy, WrapPolicy::EagerClear);
 
@@ -471,8 +559,11 @@ pub fn render_frame<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     // reused segments buffer: no per-row allocations and no retained
     // full-frame copy. `full` forces every row through (never compare against
     // the zeroed hashes, which a real payload could theoretically match).
+    //
+    // Paint bottom-to-top under EagerClear so ConPTY never sees CUP to
+    // the row below a just-filled row mid-frame (microsoft/terminal #17270).
     cache.segments.clear();
-    for row in 0..rows {
+    let mut render_one_row = |row: u16| -> io::Result<()> {
         cache.scratch.clear();
         if row < render_rows {
             render_row_bytes(
@@ -495,6 +586,16 @@ pub fn render_frame<W: Write + ?Sized, G: FrameGrid + ?Sized>(
             cache.segments.extend_from_slice(&cache.scratch);
             cache.row_hashes[row as usize] = hash;
         }
+        Ok(())
+    };
+    if clear_pending_after_last_column {
+        for row in (0..rows).rev() {
+            render_one_row(row)?;
+        }
+    } else {
+        for row in 0..rows {
+            render_one_row(row)?;
+        }
     }
 
     let cursor = (grid.cursor_position(), grid.hide_cursor());
@@ -502,6 +603,7 @@ pub fn render_frame<W: Write + ?Sized, G: FrameGrid + ?Sized>(
         // Nothing changed: emit zero bytes so the 100 ms idle timer costs no
         // wire traffic and no allocation churn. `out` is untouched and no
         // flush occurs.
+        cache.settling = false;
         return Ok(false);
     }
 
@@ -532,6 +634,12 @@ pub fn render_frame<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     cache.last_cursor = cursor;
     out.write_all(&cache.frame_buf)?;
     out.flush()?;
+    cache.last_paint_at = Some(now);
+    if cache.settling {
+        cache.settling = false;
+    } else if clear_pending_after_last_column {
+        cache.dirty_since_settle = true;
+    }
     Ok(true)
 }
 
@@ -706,8 +814,9 @@ mod tests {
 
     #[test]
     fn eager_clear_clears_pending_wrap_between_rows() {
-        // Row 0 fills the final column, then row 1 must paint its first
-        // glyph only after the pending wrap from row 0 was cleared.
+        // Each row fills the final column; its final glyph must be
+        // followed immediately by the clearing step, and eager-clear
+        // segments emit bottom-to-top (row 1 before row 0).
         let grid = grid(&["ABCD", "EFGH"], (0, 0));
         let mut writer = CountingWriter::default();
         let mut cache = FrameCache::new();
@@ -740,16 +849,25 @@ mod tests {
             .windows(b"\x1b[2;1H".len())
             .position(|w| w == b"\x1b[2;1H")
             .expect("row 2 CUP");
+        let row1_cup = bytes
+            .windows(b"\x1b[1;1H".len())
+            .position(|w| w == b"\x1b[1;1H")
+            .expect("row 1 CUP");
         let e_pos = bytes.windows(1).position(|w| w == b"E").expect("E glyph");
+        // Eager-clear hosts paint bottom-to-top: row 1's segment (CUP,
+        // glyphs, clearing step) lands before row 0's segment, so the
+        // buffer cursor never rests at the start of the row below a
+        // just-filled row when a paint lands mid-frame.
+        let h_clear_pos = bytes
+            .windows(b"H\x1b[D\r\x1b[?7l".len())
+            .position(|w| w == b"H\x1b[D\r\x1b[?7l")
+            .expect("clearing step after H");
         assert!(
-            clear_pos < row2_cup && row2_cup < e_pos,
-            "pending wrap must clear before row 1 repositions and paints E: {text:?}"
-        );
-        assert!(
-            bytes
-                .windows(b"H\x1b[D\r\x1b[?7l".len())
-                .any(|w| w == b"H\x1b[D\r\x1b[?7l"),
-            "row 1 final glyph must also clear pending wrap: {text:?}"
+            row2_cup < e_pos
+                && e_pos < h_clear_pos
+                && h_clear_pos < row1_cup
+                && row1_cup < clear_pos,
+            "eager-clear segments must emit bottom-to-top: {text:?}"
         );
         assert_eq!(writer.flush_count(), 1, "one frame, one flush");
         assert!(writer.pending().is_empty(), "no bytes left unflushed");
@@ -783,6 +901,117 @@ mod tests {
             "no part of EAGER_WRAP_CLEAR may leak on narrower rows: {:?}",
             String::from_utf8_lossy(&bytes)
         );
+    }
+
+    #[test]
+    fn eager_clear_idle_settle_repaints_once_after_quiet() {
+        // Fixed clock throughout: every stamp and query derives from
+        // t0, so scheduling cannot skew the quiet window.
+        let grid = grid(&["ABCD", "EFGH"], (0, 0));
+        let mut writer = CountingWriter::default();
+        let mut cache = FrameCache::new();
+        let t0 = Instant::now();
+        let painted = render_frame_at(
+            &mut writer,
+            &grid,
+            2,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::EagerClear,
+            t0,
+        )
+        .unwrap();
+        assert!(painted);
+        // Wake-up deadline: exactly the remaining quiet window.
+        assert_eq!(
+            cache.time_until_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(10)),
+            Some(Duration::from_millis(90))
+        );
+        assert_eq!(
+            cache.time_until_settle(WrapPolicy::Lazy, t0 + Duration::from_millis(10)),
+            None
+        );
+        // Output still active: no settle yet.
+        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(10)));
+        // Quiet past the settle window: armed exactly once.
+        assert!(cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(500)));
+        let before = writer.flushed().len();
+        let painted = render_frame_at(
+            &mut writer,
+            &grid,
+            2,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::EagerClear,
+            t0 + Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(painted, "settle paint must repaint every row");
+        assert!(writer.flushed().len() > before);
+        // The settle paint consumed the repair: no deadline remains, a
+        // second idle settle arms nothing, zero bytes are emitted.
+        assert_eq!(
+            cache.time_until_settle(WrapPolicy::EagerClear, t0 + Duration::from_secs(60)),
+            None
+        );
+        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_secs(60)));
+        let before = writer.flushed().len();
+        let painted = render_frame_at(
+            &mut writer,
+            &grid,
+            2,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::EagerClear,
+            t0 + Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(!painted, "unchanged grid after settle must emit nothing");
+        assert_eq!(writer.flushed().len(), before);
+    }
+
+    #[test]
+    fn lazy_idle_settle_never_repaints() {
+        let grid = grid(&["ABCD", "EFGH"], (0, 0));
+        let mut writer = CountingWriter::default();
+        let mut cache = FrameCache::new();
+        let t0 = Instant::now();
+        let painted = render_frame_at(
+            &mut writer,
+            &grid,
+            2,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::Lazy,
+            t0,
+        )
+        .unwrap();
+        assert!(painted);
+        // Lazy paints never arm settle repair, on either policy query.
+        assert_eq!(
+            cache.time_until_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(10)),
+            None
+        );
+        assert!(!cache.prepare_idle_settle(WrapPolicy::Lazy, t0 + Duration::from_secs(60)));
+        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_secs(60)));
+        let before = writer.flushed().len();
+        let painted = render_frame_at(
+            &mut writer,
+            &grid,
+            2,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::Lazy,
+            t0 + Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(!painted, "unchanged grid must emit nothing");
+        assert_eq!(writer.flushed().len(), before);
     }
 
     #[test]

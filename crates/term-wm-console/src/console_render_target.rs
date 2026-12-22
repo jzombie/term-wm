@@ -154,6 +154,26 @@ impl<W: Write> ConsoleRenderTarget<W> {
             frame_cache: FrameCache::new(),
         })
     }
+
+    /// Settle repair at an explicit instant (tests drive a fixed clock
+    /// instead of sleeping). Re-emits the last composed buffer without
+    /// re-running layout when the quiet gate arms.
+    fn settle_idle_at(&mut self, now: std::time::Instant) -> io::Result<bool> {
+        if !self.frame_cache.prepare_idle_settle(self.wrap_policy, now) {
+            return Ok(false);
+        }
+        let area = self.buffer.area;
+        let painted = term_wm_render::render_frame(
+            self.session.writer_mut(),
+            &BufferGrid(&self.buffer),
+            area.height,
+            area.width,
+            false,
+            &mut self.frame_cache,
+            self.wrap_policy,
+        )?;
+        Ok(painted)
+    }
 }
 
 impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
@@ -209,6 +229,15 @@ impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
         self.session.repair()?;
         self.frame_cache.reset();
         Ok(())
+    }
+
+    fn settle_idle(&mut self) -> io::Result<bool> {
+        self.settle_idle_at(std::time::Instant::now())
+    }
+
+    fn time_until_settle(&self) -> Option<std::time::Duration> {
+        self.frame_cache
+            .time_until_settle(self.wrap_policy, std::time::Instant::now())
     }
 }
 
@@ -494,6 +523,50 @@ mod tests {
     }
 
     #[test]
+    fn settle_idle_repaints_once_after_quiet_without_draw() {
+        // Settle repair runs from the idle tick, not from draw(): after
+        // the quiet window elapses with no draw() call, settle_idle()
+        // repaints the last composed buffer exactly once.
+        let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
+        rt.wrap_policy = WrapPolicy::EagerClear;
+        rt.enter().expect("enter must succeed");
+        rt.draw(|backend| {
+            let backend = backend
+                .as_any_mut()
+                .downcast_mut::<RatatuiBackend>()
+                .expect("ratatui backend");
+            backend
+                .buffer_mut()
+                .set_string(0, 0, "X", ratatui::style::Style::default());
+        })
+        .expect("draw must succeed");
+        writer.clear();
+        // Fixed future instant: the quiet window is elapsed by
+        // construction, with no wall-clock sleep.
+        let later = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        assert!(
+            rt.settle_idle_at(later).expect("settle_idle must succeed"),
+            "settle repair must repaint after the quiet window"
+        );
+        assert!(
+            !writer.bytes().is_empty(),
+            "settle repair must emit a repaint: {:?}",
+            String::from_utf8_lossy(&writer.bytes())
+        );
+        writer.clear();
+        assert!(
+            !rt.settle_idle_at(later)
+                .expect("second settle_idle must succeed"),
+            "second settle_idle must be a no-op"
+        );
+        assert!(
+            writer.bytes().is_empty(),
+            "second settle_idle must emit nothing: {:?}",
+            String::from_utf8_lossy(&writer.bytes())
+        );
+    }
+
+    #[test]
     fn enter_raw_mode_failure_emits_no_sequences() {
         reset!(FAIL_ENABLE_CALLS);
         let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
@@ -593,8 +666,9 @@ mod tests {
     fn draw_eager_clear_clears_pending_wrap_between_rows() {
         // Headed path under the eager-wrap policy: row 0 writes into the
         // final column and row 1 paints at column 0 in the SAME frame.
-        // The clearing step must land between the row 0 final glyph and
-        // the row 1 CUP, not after the frame.
+        // The clearing step must land immediately after the row 0 final
+        // glyph, inside its segment; eager-clear segments emit
+        // bottom-to-top, so row 1's segment lands first.
         let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
         rt.wrap_policy = WrapPolicy::EagerClear;
         rt.enter().expect("enter must succeed");
@@ -620,19 +694,18 @@ mod tests {
             .windows(clear_seq.len())
             .position(|w| w == clear_seq.as_slice())
             .expect("clearing step right after the row 0 final-column glyph");
-        let row2_cup = bytes[clear_pos..]
+        let row2_cup = bytes
             .windows(b"\x1b[2;1H".len())
             .position(|w| w == b"\x1b[2;1H")
-            .map(|pos| pos.saturating_add(clear_pos))
-            .expect("row 1 CUP after the clearing step");
+            .expect("row 1 CUP");
         let y_pos = bytes[row2_cup..]
             .windows(1)
             .position(|w| w == b"Y")
             .map(|pos| pos.saturating_add(row2_cup))
             .expect("row 1 first glyph");
         assert!(
-            clear_pos < row2_cup && row2_cup < y_pos,
-            "pending wrap must clear between rows inside one frame: {:?}",
+            row2_cup < y_pos && y_pos < clear_pos,
+            "eager-clear segments must emit bottom-to-top with the clearing step inside the row 0 segment: {:?}",
             String::from_utf8_lossy(&bytes)
         );
         assert!(

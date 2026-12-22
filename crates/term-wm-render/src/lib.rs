@@ -27,6 +27,20 @@ pub trait RenderTarget {
         self.exit()?;
         self.enter()
     }
+
+    /// Idle settle repair hook, invoked from the event loop's idle tick
+    /// (never from active `draw` calls). Returns `true` when a settle
+    /// repaint was emitted. Default: no-op for backends without a
+    /// diff cache to repair.
+    fn settle_idle(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Remaining quiet time before a pending settle repair may run, for
+    /// folding into the event loop poll timeout. Default: no deadline.
+    fn time_until_settle(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// DECAWM autowrap-off (`CSI ? 7 l`): suppresses eager last-column wrap
@@ -69,8 +83,11 @@ pub enum WrapPolicy {
     /// terminal's final column, emit [`EAGER_WRAP_CLEAR`] (`CSI D`, CR,
     /// and [`DECAWM_OFF`]) to clear the pending wrap conhost leaves
     /// behind (its CUP handling does not clear it, displacing the next
-    /// row's first printable character to the last column), and clamp
-    /// the cursor via CUP without re-printing.
+    /// row's first printable character to the last column), clamp the
+    /// cursor via CUP without re-printing, and emit row segments
+    /// bottom-to-top so a ConPTY buffer cursor never rests at the
+    /// start of the row below a just-filled (wrapped) row when a
+    /// mid-frame paint lands during a repaint flood.
     EagerClear,
 }
 

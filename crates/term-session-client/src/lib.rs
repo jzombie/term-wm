@@ -769,6 +769,11 @@ pub fn run_session(
                     // Periodic wake-up: re-render even when idle, so the
                     // display stays fresh after focus changes.
                     force_render = true;
+                    // One-shot settle repair per the FrameCache contract.
+                    render_cache.prepare_idle_settle(
+                        WrapPolicy::production(),
+                        std::time::Instant::now(),
+                    );
                     None
                 }
             }
@@ -1612,10 +1617,12 @@ mod tests {
 
     #[test]
     fn render_frame_eager_clear_clears_pending_wrap_between_rows() {
-        // Eager-wrap/conhost policy on a 2x4 grid: row 0 fills the final
-        // column, and its pending wrap must clear before row 1 CUPs and
-        // paints its first glyph, or conhost displaces that glyph to the
-        // last column. Glyphs still print exactly once.
+        // Eager-wrap/conhost policy on a 2x4 grid: each row fills the
+        // final column, and its pending wrap must clear immediately
+        // after the final glyph, or conhost displaces the next row's
+        // first glyph to the last column. Segments emit bottom-to-top
+        // (row 1 before row 0) on eager-clear hosts. Glyphs still print
+        // exactly once.
         let mut inner = term_wm_vt100::Parser::new(2, 4, 0);
         inner.process(b"\x1b[41mABCD\r\nEFGH\x1b[0m");
         let mut frame: Vec<u8> = Vec::new();
@@ -1649,18 +1656,22 @@ mod tests {
             .windows(b"\x1b[2;1H".len())
             .position(|w| w == b"\x1b[2;1H")
             .expect("row 1 CUP");
+        let row1_cup = frame
+            .windows(b"\x1b[1;1H".len())
+            .position(|w| w == b"\x1b[1;1H")
+            .expect("row 0 CUP");
         let e_pos = frame.windows(1).position(|w| w == b"E").expect("E glyph");
-        assert!(
-            clear_pos < row2_cup && row2_cup < e_pos,
-            "pending wrap must clear before row 1 repositions and paints E: {:?}",
-            String::from_utf8_lossy(&frame)
-        );
         let h_clear_seq: Vec<u8> = [b"H".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
+        let h_clear_pos = frame
+            .windows(h_clear_seq.len())
+            .position(|w| w == h_clear_seq.as_slice())
+            .expect("clearing step after row 1 final glyph");
         assert!(
-            frame
-                .windows(h_clear_seq.len())
-                .any(|w| w == h_clear_seq.as_slice()),
-            "row 1 final glyph must also clear pending wrap: {:?}",
+            row2_cup < e_pos
+                && e_pos < h_clear_pos
+                && h_clear_pos < row1_cup
+                && row1_cup < clear_pos,
+            "eager-clear segments must emit bottom-to-top: {:?}",
             String::from_utf8_lossy(&frame)
         );
         let mut outer = term_wm_vt100::Parser::new(2, 4, 0);
