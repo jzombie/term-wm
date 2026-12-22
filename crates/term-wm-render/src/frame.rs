@@ -151,8 +151,8 @@ impl FrameCache {
     /// Eager-clear hosts only: a paint that landed mid-frame during a
     /// repaint flood can leave a row displaced on the host while the
     /// snapshot is correct, and the diff would then suppress its repair
-    /// indefinitely. When at least [`SETTLE_QUIET`] elapsed since the
-    /// last committed EagerMargin paint, forget the snapshot and mark
+    /// indefinitely. When the configured settle-quiet interval has elapsed
+    /// since the last committed EagerMargin paint, forget the snapshot and mark
     /// the next paint as the settle repair (which does not re-arm).
     /// Returns `false` unconditionally for [`WrapPolicy::Lazy`] and
     /// whenever nothing is pending or output is still active, so idle
