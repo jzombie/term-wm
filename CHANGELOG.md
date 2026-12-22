@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- On Windows, frame content no longer wraps to the opposite side of the terminal when a row touches the last column.
+
 ## [0.10.24-alpha] - 2026-12-21
 
 ### Fixed
