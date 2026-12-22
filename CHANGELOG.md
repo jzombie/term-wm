@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Fixed
 
-- Sessions no longer stay shrunk to a disconnected viewer's size after an abrupt network drop; the stale viewer is now detected and removed automatically (#456).
+- Sessions no longer stay shrunk to a disconnected viewer's size after an abrupt network drop; the stale viewer is now detected and removed automatically (#456). Detection through an SSH-attached terminal currently applies on Unix only.
 
 ## [0.10.26-alpha] - 2026-12-22
 

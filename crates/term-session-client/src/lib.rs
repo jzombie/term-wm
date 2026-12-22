@@ -7,7 +7,7 @@ pub use remote_pane::RemotePane;
 use std::io::{self, IsTerminal, Write, stdout};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use muxio_rpc_service_endpoint::RpcServiceEndpointInterface;
 use muxio_tokio_mpsc_adapter::ChannelCallerExt;
@@ -78,6 +78,10 @@ const INITIAL_WAIT_SLEEP_MS: u64 = 50;
 /// Crossterm input polling interval (ms).  Short enough for responsive
 /// input, long enough to keep CPU idle when nothing is happening.
 const INPUT_POLL_MS: u64 = 50;
+
+/// Failed initial probe attempts tolerated before giving up on gating
+/// (terminal presumed not to answer CPR) and stamping unconditionally.
+const MAX_INITIAL_PROBE_ATTEMPTS: u32 = 2;
 
 /// Sleep duration (ms) in the output-backpressure loop when the PTY
 /// output channel is saturated.
@@ -349,14 +353,125 @@ fn client_ssh_port() -> Option<u16> {
 
 /// Transport keepalive configuration for the long-lived viewer connection:
 /// muxio's default cadence (5s ping / 15s idle) plus an application-progress
-/// probe. The probe is stamped once per main-loop iteration in
-/// `run_session_with_margin_mode` (that loop wakes at least every 100ms via
-/// its timer branch, so an idle-but-healthy viewer never goes stale). If the
-/// loop wedges outside muxio, stamps stop, pongs stop, and the server
-/// watchdog declares this viewer dead and evicts it instead of leaving a
-/// ghost that pins the shared session geometry (#456).
+/// probe. The probe is stamped in `run_session_with_margin_mode`: on a
+/// TTY, post-proof stamps come only from stdin events and terminal
+/// probe replies; otherwise once per main-loop iteration (that loop
+/// wakes at least every 100ms via its timer branch, so an
+/// idle-but-healthy viewer never goes stale). If the loop wedges outside
+/// muxio, or the terminal link behind the viewer dies, stamps stop,
+/// pongs stop, and the server watchdog declares this viewer dead and
+/// evicts it instead of leaving a ghost that pins the shared session
+/// geometry (#456).
 fn session_keepalive_config() -> KeepaliveConfig {
     KeepaliveConfig::default().with_progress(ProgressProbe::new())
+}
+
+/// Probe cadence derived from the keepalive progress window: probe
+/// after half a window of stdin idle, retry a quarter window after
+/// the previous attempt ended. A healthy reply therefore stamps well
+/// inside the window at any config scale.
+fn probe_intervals(progress_timeout: Duration) -> (Duration, Duration) {
+    (progress_timeout / 2, progress_timeout / 4)
+}
+
+/// Whether to probe now: stdin idle past `idle_threshold`, at most one
+/// attempt per `retry_interval` (measured from attempt end), and at
+/// most `MAX_INITIAL_PROBE_ATTEMPTS` failures before first proof.
+fn probe_due(
+    proven: bool,
+    attempts: u32,
+    idle_for: Duration,
+    since_last_attempt_end: Duration,
+    idle_threshold: Duration,
+    retry_interval: Duration,
+) -> bool {
+    if !proven && attempts >= MAX_INITIAL_PROBE_ATTEMPTS {
+        return false;
+    }
+    idle_for >= idle_threshold && since_last_attempt_end >= retry_interval
+}
+
+/// Main-loop side of a probe reply: consume the signal, latch proof,
+/// and report whether this iteration should stamp for it. Stamping
+/// stays on the main loop so a wedged loop cannot be masked.
+fn reply_stamp(signal: &AtomicBool, proven: &mut bool) -> bool {
+    let replied = signal.swap(false, Ordering::AcqRel);
+    if replied {
+        *proven = true;
+    }
+    replied
+}
+
+/// Probe loop: `query` probes the terminal (blocking, probe thread
+/// only); `on_reply` only signals the main loop, never stamps. The
+/// query's write cannot interleave a frame: both the renderer and
+/// crossterm's Unix query write via `io::stdout`, whose lock is held
+/// for each whole `write_all`, so the query lands only before or
+/// after an entire frame buffer.
+#[allow(clippy::too_many_arguments)]
+fn terminal_probe_loop<F: FnMut() -> bool, G: FnMut()>(
+    mut query: F,
+    mut on_reply: G,
+    last_activity: Arc<Mutex<Instant>>,
+    stop: Arc<AtomicBool>,
+    idle_threshold: Duration,
+    retry_interval: Duration,
+    poll_interval: Duration,
+) {
+    let mut proven = false;
+    let mut attempts = 0u32;
+    let mut last_attempt_end = Instant::now()
+        .checked_sub(retry_interval)
+        .unwrap_or_else(Instant::now);
+    while !stop.load(Ordering::Relaxed) {
+        let idle_for = last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed();
+        if probe_due(
+            proven,
+            attempts,
+            idle_for,
+            last_attempt_end.elapsed(),
+            idle_threshold,
+            retry_interval,
+        ) {
+            let ok = query();
+            last_attempt_end = Instant::now();
+            if ok {
+                proven = true;
+                attempts = 0;
+                *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                on_reply();
+            } else if !proven {
+                attempts += 1;
+                if attempts >= MAX_INITIAL_PROBE_ATTEMPTS {
+                    // Terminal never answered: gating is abandoned
+                    // (main loop stamps unconditionally), so exit
+                    // instead of polling for the rest of the session.
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
+/// Joins the probe thread on drop (declared after the terminal guard,
+/// so it runs first: no probe write can land after raw mode ends).
+/// Worst-case join wait is one in-flight query timeout.
+struct TerminalProbeGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TerminalProbeGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Connect to a term-session gateway and run the TUI viewer for `channel`.
@@ -788,13 +903,75 @@ pub fn run_session_with_margin_mode(
     // iteration must not inherit an already-stale probe.
     client.mark_progress();
 
+    // Terminal-liveness gating (#456): the muxio socket is local, so a
+    // dead SSH link leaves it healthy. On Unix a probe thread queries
+    // the terminal itself (CPR `ESC[6n`; crossterm drops `ESC[0n]`
+    // replies, CPR is the only retrievable one) and signals replies;
+    // only this main loop stamps, so a wedged loop still stalls the
+    // probe. Windows `cursor::position()` is a local console API and
+    // cannot probe a remote terminal, so gating stays off there.
+    let mut gate_on_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    #[cfg(not(unix))]
+    {
+        gate_on_terminal = false;
+    }
+    let progress_timeout = client.keepalive_config().map_or_else(
+        || KeepaliveConfig::default().progress_timeout,
+        |c| c.progress_timeout,
+    );
+    let (probe_idle_threshold, probe_retry_interval) = probe_intervals(progress_timeout);
+    let last_terminal_activity = Arc::new(Mutex::new(
+        Instant::now()
+            .checked_sub(probe_idle_threshold)
+            .unwrap_or_else(Instant::now),
+    ));
+    let terminal_reply_received = Arc::new(AtomicBool::new(false));
+    let probe_stop = Arc::new(AtomicBool::new(false));
+    let _probe_guard = if gate_on_terminal {
+        let guard_stop = Arc::clone(&probe_stop);
+        let probe_activity = Arc::clone(&last_terminal_activity);
+        let probe_signal = Arc::clone(&terminal_reply_received);
+        let probe_stop_thread = Arc::clone(&probe_stop);
+        let spawned = std::thread::Builder::new()
+            .name("terminal-liveness-probe".into())
+            .spawn(move || {
+                let poll_interval = (probe_retry_interval / 10).max(Duration::from_millis(10));
+                terminal_probe_loop(
+                    || crossterm::cursor::position().is_ok(),
+                    move || probe_signal.store(true, Ordering::Release),
+                    probe_activity,
+                    probe_stop_thread,
+                    probe_idle_threshold,
+                    probe_retry_interval,
+                    poll_interval,
+                );
+            });
+        match spawned {
+            Ok(handle) => Some(TerminalProbeGuard {
+                stop: guard_stop,
+                handle: Some(handle),
+            }),
+            Err(_) => {
+                // No probe thread: fall back to unconditional stamping.
+                gate_on_terminal = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut pending_input: Option<Event> = None;
+    let mut terminal_proven = false;
     loop {
-        // Liveness proof for the server keepalive watchdog (#456): stamp
-        // once per iteration. The select below wakes at least every 100ms
-        // (timer branch), so a healthy idle viewer keeps stamping; a wedged
-        // loop stops, pongs cease, and the server evicts this viewer.
-        client.mark_progress();
+        // Stamp unconditionally until the terminal proves CPR support
+        // (or when ungated); after proof, stamp only on a probe reply
+        // signal or a real stdin event below, so a wedged loop or a
+        // dead terminal link stalls the probe within one window.
+        let replied = reply_stamp(&terminal_reply_received, &mut terminal_proven);
+        if !gate_on_terminal || !terminal_proven || replied {
+            client.mark_progress();
+        }
 
         let mut force_render = false;
         let mut clear_display = false;
@@ -882,6 +1059,17 @@ pub fn run_session_with_margin_mode(
                 }
             }
         };
+
+        // Any real stdin event proves the terminal link is alive now:
+        // stamp directly (post-proof) and defer the next probe.
+        if input_event.is_some() {
+            *last_terminal_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            if gate_on_terminal && terminal_proven {
+                client.mark_progress();
+            }
+        }
 
         // Drain any additional buffered PTY data
         let has_new_data = pane.drain_pushes() || input_event.is_none();
@@ -1145,6 +1333,165 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use term_wm_events::{KeyCode, KeyEvent, MouseButton, MouseEvent};
+
+    #[test]
+    fn probe_due_gating() {
+        let (idle_threshold, retry_interval) = probe_intervals(Duration::from_secs(5));
+        assert_eq!(idle_threshold, Duration::from_millis(2500));
+        assert_eq!(retry_interval, Duration::from_millis(1250));
+
+        let due = |proven, attempts, idle_for, since_end| {
+            probe_due(
+                proven,
+                attempts,
+                idle_for,
+                since_end,
+                idle_threshold,
+                retry_interval,
+            )
+        };
+        // Active stdin proves liveness by itself: no probe needed.
+        assert!(!due(
+            true,
+            0,
+            Duration::from_secs(1),
+            Duration::from_secs(10)
+        ));
+        // Idle long enough, attempt spacing satisfied: probe.
+        assert!(due(true, 0, Duration::from_secs(3), Duration::from_secs(2)));
+        // Attempt spacing not yet satisfied: wait.
+        assert!(!due(
+            true,
+            0,
+            Duration::from_secs(5),
+            Duration::from_millis(500)
+        ));
+        // Unproven terminal gets bounded initial attempts, then probing
+        // stops for good (fallback is unconditional stamping).
+        assert!(due(
+            false,
+            1,
+            Duration::from_secs(3),
+            Duration::from_secs(2)
+        ));
+        assert!(!due(
+            false,
+            MAX_INITIAL_PROBE_ATTEMPTS,
+            Duration::from_secs(60),
+            Duration::from_secs(60)
+        ));
+        // After proof, the attempt budget no longer applies.
+        assert!(due(
+            true,
+            MAX_INITIAL_PROBE_ATTEMPTS,
+            Duration::from_secs(3),
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn reply_stamp_latches_proof_and_consumes_signal() {
+        let signal = AtomicBool::new(false);
+        let mut proven = false;
+        assert!(!reply_stamp(&signal, &mut proven));
+        assert!(!proven);
+        signal.store(true, Ordering::Release);
+        assert!(reply_stamp(&signal, &mut proven));
+        assert!(proven);
+        // Consumed: a second consume reports no new reply.
+        assert!(!reply_stamp(&signal, &mut proven));
+        assert!(proven);
+    }
+
+    /// Runs `terminal_probe_loop` on a thread with fake query/signal
+    /// callbacks at test timescale.
+    fn run_fake_probe(
+        replying: Arc<AtomicBool>,
+    ) -> (
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<std::sync::atomic::AtomicU32>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::AtomicU32;
+        let queries = Arc::new(AtomicU32::new(0));
+        let stamps = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let q = Arc::clone(&queries);
+        let s_count = Arc::clone(&stamps);
+        let handle = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                terminal_probe_loop(
+                    move || {
+                        q.fetch_add(1, Ordering::Relaxed);
+                        replying.load(Ordering::Relaxed)
+                    },
+                    move || {
+                        s_count.fetch_add(1, Ordering::Relaxed);
+                    },
+                    Arc::new(Mutex::new(
+                        Instant::now()
+                            .checked_sub(Duration::from_secs(10))
+                            .unwrap_or_else(Instant::now),
+                    )),
+                    stop,
+                    Duration::from_millis(20),
+                    Duration::from_millis(10),
+                    Duration::from_millis(2),
+                );
+            }
+        });
+        (queries, stamps, stop, handle)
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn probe_loop_stamps_on_replies_only() {
+        let replying = Arc::new(AtomicBool::new(true));
+        let (_queries, stamps, stop, handle) = run_fake_probe(Arc::clone(&replying));
+        wait_until(|| stamps.load(Ordering::Relaxed) >= 3, "healthy stamps");
+
+        // Terminal link dies: query keeps failing, stamps must stop.
+        replying.store(false, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        let settled = stamps.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(stamps.load(Ordering::Relaxed), settled);
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn probe_loop_caps_initial_attempts_when_terminal_never_replies() {
+        let replying = Arc::new(AtomicBool::new(false));
+        let (queries, stamps, _stop, handle) = run_fake_probe(replying);
+        wait_until(
+            || queries.load(Ordering::Relaxed) >= MAX_INITIAL_PROBE_ATTEMPTS,
+            "initial attempts",
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(queries.load(Ordering::Relaxed), MAX_INITIAL_PROBE_ATTEMPTS);
+        assert_eq!(stamps.load(Ordering::Relaxed), 0);
+        // Thread exits on its own once attempts are exhausted, without
+        // the stop flag ever being set.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = handle.join();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("probe thread should exit after exhausting initial attempts");
+    }
 
     #[test]
     fn should_block_nesting_truth_table() {
