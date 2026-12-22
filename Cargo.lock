@@ -1977,6 +1977,8 @@ dependencies = [
 [[package]]
 name = "muxio-core"
 version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a3fe7b29a8b34b7f531cf8864bcaeaddf3fb751f5694c9e202fee1142e91e2d"
 dependencies = [
  "once_cell",
  "tracing",
@@ -1997,6 +1999,8 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service"
 version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b03d1157a8aa0a9f2107988e9c56ac7ffae8bc317b0ac4deac3c7c1b9f30308d"
 dependencies = [
  "bitcode",
  "num_enum",
@@ -2020,6 +2024,8 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service-caller"
 version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e110f65881255838c30c640ebbf9e247334633377c301e6cda2730671f7da3e0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2046,6 +2052,8 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service-endpoint"
 version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee82604713da88cc1b0b9d94f3394349aa1697697770712c2557973bcbe4fd65"
 dependencies = [
  "async-trait",
  "bitcode",
@@ -2076,6 +2084,8 @@ dependencies = [
 [[package]]
 name = "muxio-tokio-mpsc-adapter"
 version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08a5bbc7e93b6bec55eda6fa127c6a0c7f3c9e8cac4438af00c4d74d47253c34"
 dependencies = [
  "async-trait",
  "muxio-core 0.18.0-alpha",
@@ -2089,6 +2099,8 @@ dependencies = [
 [[package]]
 name = "muxio-tokio-rpc-ipc-client"
 version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ccec4264ef2bcbb100f164b6add5bd61523f910c1bdf304cea826856358dd7b"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2105,6 +2117,8 @@ dependencies = [
 [[package]]
 name = "muxio-tokio-rpc-ipc-server"
 version = "0.18.0-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95c68f0da3a13172448fa760cbb7c00aef91835b192ebbf521bcb00e7b406655"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4131,6 +4145,8 @@ dependencies = [
 [[package]]
 name = "term-wm-vt100"
 version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4224e023e1d961a5458c0b46bd5f6977afc461637b6f22a84e7c60fd4a03e162"
 dependencies = [
  "itoa",
  "unicode-width",
@@ -5112,3 +5128,7 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
+
+[[patch.unused]]
+name = "term-wm-vt100"
+version = "0.18.1-patch.1"
