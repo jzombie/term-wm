@@ -108,26 +108,7 @@ fn run() -> io::Result<()> {
     // 1. Standalone daemon mode
     #[cfg(feature = "session-persistence")]
     if cli.daemon && term_wm_config::runtime::session_persistence_enabled() {
-        // Diagnostics: detached daemons null their stdio; without a subscriber
-        // events vanish. Bootstrap process-global daemon state synchronously
-        // on the main thread before the runtime starts: exclusive file
-        // subscriber (TERM_WM_LOG_FILE), panic hook, process name, and session
-        // detachment. run_gateway remains pure and does not mutate global state.
-        term_session::bootstrap_daemon();
-
-        // A pinned `--gateway` (passed by the parent launcher's auto-spawn)
-        // bypasses all resolution heuristics and binds byte-exact the socket
-        // the client probed before spawning this daemon.
-        let gateway = match cli.gateway.as_deref() {
-            Some(pinned) => term_session::ChannelName::parse_gateway(pinned)
-                .map_err(|e| io::Error::other(format!("invalid --gateway '{pinned}': {e}")))?,
-            None => term_session::auto_spawn::resolve_gateway(),
-        };
-        let rt = tokio::runtime::Runtime::new()?;
-        return rt
-            .block_on(term_session::server::run_gateway(gateway))
-            .map(|_| ())
-            .map_err(|e| io::Error::other(format!("{e}")));
+        return term_session::run_daemon_with_options(cli.gateway.as_deref(), None);
     }
 
     // 2. Headless client mode (no WM chrome)
