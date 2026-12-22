@@ -10,6 +10,11 @@ repository.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# BufferGrid adapter over ratatui::buffer::Buffer. Opt-in so the
+# default build of this crate stays ratatui-free.
+ratatui = ["dep:ratatui", "dep:unicode-width"]
+
 [dependencies]
 ratatui = { workspace = true, optional = true }
 unicode-width = { workspace = true, optional = true }
@@ -18,11 +23,6 @@ unicode-width = { workspace = true, optional = true }
 # TestGrid measures glyph widths unconditionally, so tests need the
 # crate even when the ratatui feature (and its production dep) is off.
 unicode-width = { workspace = true }
-
-[features]
-# BufferGrid adapter over ratatui::buffer::Buffer. Opt-in so the
-# default build of this crate stays ratatui-free.
-ratatui = ["dep:ratatui", "dep:unicode-width"]
 
 [lints]
 workspace = true

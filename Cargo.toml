@@ -51,11 +51,11 @@ resolver = "2"
 release_branch = "pre-release"
 release_bins = ["term-wm"]
 release_targets = [
-  "x86_64-unknown-linux-musl",
-  "aarch64-unknown-linux-musl",
-  "aarch64-apple-darwin",
-  "x86_64-pc-windows-msvc",
-  "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
 ]
 release_installer_variant = "generic"
 release_build_args = ["--all-features"]
@@ -84,7 +84,14 @@ release_github_release = true
 [workspace.metadata.promotion_gate]
 staging_branch = "pre-release"
 target_branch = "main"
-required_checks = ["test", "coverage (cargo-llvm-cov)", "udeps", "lint (linux tools)", "lint (windows runner)", "build docker image"]
+required_checks = [
+    "test",
+    "coverage (cargo-llvm-cov)",
+    "udeps",
+    "lint (linux tools)",
+    "lint (windows runner)",
+    "build docker image",
+]
 
 [workspace.package]
 authors = ["Jeremy Harris <jeremy.harris@zenosmosis.com>"]
