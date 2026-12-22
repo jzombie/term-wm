@@ -3706,6 +3706,7 @@ dependencies = [
  "crossterm",
  "indoc",
  "ratatui",
+ "term-wm-render",
 ]
 
 [[package]]
@@ -3781,6 +3782,7 @@ dependencies = [
  "term-wm-crossterm-adapter",
  "term-wm-events",
  "term-wm-pty-engine",
+ "term-wm-render",
  "term-wm-vt100",
  "tokio",
  "tracing",

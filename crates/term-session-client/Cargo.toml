@@ -31,6 +31,7 @@ term-sys-io = { workspace = true }
 term-wm-crossterm-adapter = { workspace = true }
 term-wm-events = { workspace = true }
 term-wm-pty-engine = { workspace = true }
+term-wm-render = { workspace = true }
 term-wm-vt100 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

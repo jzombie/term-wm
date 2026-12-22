@@ -28,3 +28,39 @@ pub trait RenderTarget {
         self.enter()
     }
 }
+
+/// DECAWM autowrap-off (`CSI ? 7 l`): suppresses eager last-column wrap
+/// on Windows console/ConPTY hosts. Raw bytes are used because
+/// crossterm's WinAPI `DisableLineWrap` fails on those hosts.
+pub const DECAWM_OFF: &[u8] = b"\x1b[?7l";
+
+/// DECAWM autowrap-on sequence (`CSI ? 7 h`), restoring the mode
+/// disabled by [`DECAWM_OFF`] before teardown or cursor placement.
+pub const DECAWM_ON: &[u8] = b"\x1b[?7h";
+
+/// Write [`DECAWM_OFF`] to `writer`, disabling autowrap for subsequent
+/// full-width row payloads.
+pub fn disable_autowrap<W: std::io::Write + ?Sized>(writer: &mut W) -> std::io::Result<()> {
+    writer.write_all(DECAWM_OFF)
+}
+
+/// Write [`DECAWM_ON`] to `writer`, restoring autowrap disabled by
+/// [`disable_autowrap`].
+pub fn enable_autowrap<W: std::io::Write + ?Sized>(writer: &mut W) -> std::io::Result<()> {
+    writer.write_all(DECAWM_ON)
+}
+
+#[allow(clippy::unwrap_used)]
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn helpers_accept_dyn_write() {
+        let mut buf: Vec<u8> = Vec::new();
+        let writer: &mut dyn std::io::Write = &mut buf;
+        super::disable_autowrap(writer).unwrap();
+        super::enable_autowrap(writer).unwrap();
+        let mut expected = super::DECAWM_OFF.to_vec();
+        expected.extend_from_slice(super::DECAWM_ON);
+        assert_eq!(buf, expected);
+    }
+}

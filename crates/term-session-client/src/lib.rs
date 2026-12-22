@@ -31,6 +31,7 @@ use term_wm_events::{Event, KeyKind, KeyModifiers, MouseEventKind};
 use term_wm_pty_engine::Pane;
 use term_wm_pty_engine::input_encoding::{key_to_bytes, mouse_event_to_bytes};
 use term_wm_pty_engine::signal::install_sigint_handler;
+use term_wm_render::{DECAWM_OFF, DECAWM_ON, disable_autowrap, enable_autowrap};
 use term_wm_vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 
 /// Disable Windows console "QuickEdit" mode so mouse clicks select nothing and
@@ -161,6 +162,8 @@ pub fn init_terminal<W: Write>(mut writer: W) -> io::Result<TerminalGuard<W>> {
         enable_raw_mode()?;
     }
     writer.queue(EnterAlternateScreen)?;
+    // Suppress eager last-column wrap before the first frame paints.
+    disable_autowrap(&mut writer)?;
     writer.queue(Hide)?;
     writer.queue(EnableBracketedPaste)?;
     writer.queue(crossterm::event::EnableMouseCapture)?;
@@ -198,7 +201,7 @@ impl<W: Write> Drop for TerminalGuard<W> {
             let _ = writer.queue(Show);
             let _ = writer.queue(LeaveAlternateScreen);
             // Restore primary-screen autowrap in case teardown interrupted a frame.
-            let _ = writer.write_all(DECAWM_ON);
+            let _ = enable_autowrap(writer);
             if std::io::stdin().is_terminal() {
                 let _ = disable_raw_mode();
             }
@@ -994,10 +997,6 @@ fn apply_sgr(out: &mut dyn Write, style: &CellStyle) -> io::Result<()> {
 const FRAME_BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[0m";
 // Full-screen clear, emitted only when `clear_display` is set (resize).
 const CLEAR_DISPLAY_SEQ: &[u8] = b"\x1b[2J";
-// DECAWM off: row payloads assume DECAWM-off entry (issue #115).
-const DECAWM_OFF: &[u8] = b"\x1b[?7l";
-// DECAWM on, restoring the mode before cursor placement (issue #115).
-const DECAWM_ON: &[u8] = b"\x1b[?7h";
 // SGR reset: every emitted row opens with this; every paint closes with it.
 const SGR_RESET: &[u8] = b"\x1b[0m";
 // Erase to end of line with default background (issue #115 margin rule).
@@ -1199,7 +1198,9 @@ fn render_row_bytes(
 /// clears the latch in the receiver, so the latch is rebuilt by printing
 /// into the final column with DECAWM on. SGR resets are non-motion sequences
 /// and preserve the latch. DECAWM mode itself persists across CUP, so the
-/// single ?7h below covers the reconstruction too.
+/// single ?7h below covers the reconstruction too. Callers pass
+/// `reconstruct_pending_wrap: false` on eager-wrap hosts (Windows).
+#[allow(clippy::too_many_arguments)]
 fn append_cursor_trailer(
     buf: &mut Vec<u8>,
     screen: &Screen,
@@ -1208,11 +1209,14 @@ fn append_cursor_trailer(
     render_cols: u16,
     rows: u16,
     cols: u16,
+    reconstruct_pending_wrap: bool,
 ) -> io::Result<()> {
     buf.extend_from_slice(DECAWM_ON);
     buf.extend_from_slice(SGR_RESET);
     let (cur_row, cur_col) = screen.cursor_position();
-    if cur_col >= inner_cols
+    // Skip pending-wrap reconstruction on eager-wrap hosts to avoid wrapping/scrolling.
+    if reconstruct_pending_wrap
+        && cur_col >= inner_cols
         && render_cols == inner_cols
         && render_cols > 0
         && cur_row < render_rows
@@ -1302,6 +1306,32 @@ pub fn render_frame(
     clear_display: bool,
     cache: &mut RenderCache,
 ) -> io::Result<bool> {
+    render_frame_with_options(
+        out,
+        screen,
+        rows,
+        cols,
+        clear_display,
+        cache,
+        !cfg!(windows),
+    )
+}
+
+/// [`render_frame`] with an explicit pending-wrap reconstruction policy:
+/// `true` rebuilds the receiver's pending-wrap latch by re-printing the
+/// boundary cell (lazy-wrap hosts); `false` clamps the cursor via CUP
+/// instead (eager-wrap hosts). Parameterized so both policies are
+/// testable on any OS.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_frame_with_options(
+    out: &mut dyn Write,
+    screen: &Screen,
+    rows: u16,
+    cols: u16,
+    clear_display: bool,
+    cache: &mut RenderCache,
+    reconstruct_pending_wrap: bool,
+) -> io::Result<bool> {
     // Truncate the inner grid to the target viewport (issue #115): when a
     // nested session is wider than the outer window, emitting past the outer
     // width would clamp excess cells into the margin column of the receiving
@@ -1380,6 +1410,7 @@ pub fn render_frame(
         render_cols,
         rows,
         cols,
+        reconstruct_pending_wrap,
     )?;
     if screen.hide_cursor() {
         cache.frame_buf.extend_from_slice(CURSOR_HIDE_SEQ);
@@ -1534,6 +1565,25 @@ mod tests {
             bytes
                 .windows(b"\x1b[?2004h".len())
                 .any(|w| w == b"\x1b[?2004h")
+        );
+    }
+
+    #[test]
+    fn init_terminal_writes_decawm_off() {
+        let (writer, buf) = TestWriter::new();
+        let _guard = init_terminal(writer).expect("init_terminal");
+        let bytes = buf.lock().unwrap();
+        let enter_pos = bytes
+            .windows(b"\x1b[?1049h".len())
+            .position(|w| w == b"\x1b[?1049h")
+            .expect("init_terminal must enter the alternate screen");
+        let decawm_pos = bytes
+            .windows(b"\x1b[?7l".len())
+            .position(|w| w == b"\x1b[?7l")
+            .expect("init_terminal must emit DECAWM off");
+        assert!(
+            decawm_pos > enter_pos,
+            "DECAWM off must follow EnterAlternateScreen"
         );
     }
 
@@ -1807,13 +1857,14 @@ mod tests {
         inner.process(inner_bytes);
         let mut frame: Vec<u8> = Vec::new();
         let mut cache = RenderCache::new();
-        render_frame(
+        render_frame_with_options(
             &mut frame,
             inner.screen(),
             target_rows,
             target_cols,
             false,
             &mut cache,
+            true,
         )
         .expect("render frame");
         let mut outer = term_wm_vt100::Parser::new(target_rows, target_cols, 0);
@@ -1855,7 +1906,8 @@ mod tests {
         assert_eq!(inner.screen().cursor_position(), (0, 4));
         let mut frame: Vec<u8> = Vec::new();
         let mut cache = RenderCache::new();
-        render_frame(&mut frame, inner.screen(), 1, 4, false, &mut cache).expect("render");
+        render_frame_with_options(&mut frame, inner.screen(), 1, 4, false, &mut cache, true)
+            .expect("render");
         let mut outer = term_wm_vt100::Parser::new(1, 4, 0);
         outer.process(&frame);
         assert_eq!(
@@ -1864,6 +1916,38 @@ mod tests {
             "outer parser must latch pending-wrap like the inner one",
         );
         assert_eq!(outer.screen().contents(), "ABCD");
+    }
+
+    #[test]
+    fn render_frame_without_reconstruction_clamps_cursor_without_reprint() {
+        // Eager-wrap policy: no boundary-cell re-print, cursor clamped
+        // to the final column via CUP instead of latching pending wrap.
+        let mut inner = term_wm_vt100::Parser::new(1, 4, 0);
+        inner.process(b"ABCD");
+        assert_eq!(inner.screen().cursor_position(), (0, 4));
+        let mut frame: Vec<u8> = Vec::new();
+        let mut cache = RenderCache::new();
+        render_frame_with_options(&mut frame, inner.screen(), 1, 4, false, &mut cache, false)
+            .expect("render");
+        assert_eq!(
+            frame.windows(1).filter(|w| *w == b"D").count(),
+            1,
+            "boundary cell must be painted once, never re-printed: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        assert!(
+            frame.windows(b"\x1b[1;4H".len()).any(|w| w == b"\x1b[1;4H"),
+            "trailer must clamp the cursor to the final column via CUP: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        let mut outer = term_wm_vt100::Parser::new(1, 4, 0);
+        outer.process(&frame);
+        assert_eq!(outer.screen().contents(), "ABCD");
+        assert_eq!(
+            outer.screen().cursor_position(),
+            (0, 3),
+            "cursor must clamp to the final column without latching pending wrap",
+        );
     }
 
     #[test]
@@ -1948,7 +2032,8 @@ mod tests {
     ) -> (bool, Vec<u8>) {
         let mut out = Vec::new();
         let painted =
-            render_frame(&mut out, screen, rows, cols, clear_display, cache).expect("render frame");
+            render_frame_with_options(&mut out, screen, rows, cols, clear_display, cache, true)
+                .expect("render frame");
         (painted, out)
     }
 
@@ -2457,10 +2542,20 @@ mod snapshot_tests {
         let screen = parser.screen();
         let (rows, cols) = screen.size();
         let mut out = Vec::new();
-        // Fresh cache per capture: each snapshot is a full paint through the
-        // same unified path production uses on first attach.
+        // Fresh cache per capture, pending-wrap reconstruction enabled so
+        // snapshot bytes are platform-independent (production passes
+        // `!cfg!(windows)` via render_frame).
         let mut cache = RenderCache::new();
-        render_frame(&mut out, screen, rows, cols, clear_display, &mut cache).unwrap();
+        render_frame_with_options(
+            &mut out,
+            screen,
+            rows,
+            cols,
+            clear_display,
+            &mut cache,
+            true,
+        )
+        .unwrap();
         out
     }
 

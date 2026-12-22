@@ -19,10 +19,7 @@ use term_wm_core::io::RenderTarget;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-// Raw DECAWM off/on sequences. Suppresses eager last-column wrap on Windows
-// console/ConPTY pipes where crossterm's WinAPI DisableLineWrap fails.
-const DECAWM_OFF: &[u8] = b"\x1b[?7l";
-const DECAWM_ON: &[u8] = b"\x1b[?7h";
+use term_wm_render::{disable_autowrap, enable_autowrap};
 
 /// Terminal render target backed by a crossterm/ratatui terminal.
 ///
@@ -178,7 +175,7 @@ impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
                 EnterAlternateScreen,
                 EnableBracketedPaste,
             )?;
-            self.terminal.backend_mut().write_all(DECAWM_OFF)?;
+            disable_autowrap(self.terminal.backend_mut())?;
             self.terminal.hide_cursor()?;
             self.terminal.backend_mut().flush()
         })();
@@ -227,10 +224,7 @@ impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
                 LeaveAlternateScreen,
             ),
         );
-        record(
-            &mut result,
-            self.terminal.backend_mut().write_all(DECAWM_ON),
-        );
+        record(&mut result, enable_autowrap(self.terminal.backend_mut()));
         record(&mut result, self.terminal.show_cursor());
         record(&mut result, self.terminal.backend_mut().flush());
 
@@ -245,7 +239,7 @@ impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
         F: FnOnce(&mut dyn RenderBackend),
     {
         // Re-asserted per frame so a terminal reset cannot re-enable wrap.
-        self.terminal.backend_mut().write_all(DECAWM_OFF)?;
+        disable_autowrap(self.terminal.backend_mut())?;
         self.terminal
             .draw(move |frame| {
                 let area = frame.area();
@@ -261,7 +255,7 @@ impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
     fn repair(&mut self) -> io::Result<()> {
         // Clear the screen and hide cursor without leaving alternate
         // screen or toggling raw mode (which would cause flicker).
-        self.terminal.backend_mut().write_all(DECAWM_OFF)?;
+        disable_autowrap(self.terminal.backend_mut())?;
         queue!(self.terminal.backend_mut(), Clear(ClearType::All))?;
         self.terminal.hide_cursor()?;
         self.terminal.backend_mut().flush()

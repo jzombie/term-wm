@@ -23,10 +23,7 @@ use ratatui::{
 
 const GLYPHS: [&str; 10] = [".", ",", ":", "-", ";", "+", "*", "x", "#", "@"];
 
-// DECAWM off/on, re-asserted per frame: eager last-column wrap on Windows
-// console/ConPTY would corrupt full-width rows.
-const DECAWM_OFF: &[u8] = b"\x1b[?7l";
-const DECAWM_ON: &[u8] = b"\x1b[?7h";
+use term_wm_render::{disable_autowrap, enable_autowrap};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -93,7 +90,7 @@ fn main() -> io::Result<()> {
     let mut guard = BenchTerminalGuard { armed: true };
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    stdout.write_all(DECAWM_OFF)?;
+    disable_autowrap(&mut stdout)?;
     stdout.flush()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -127,7 +124,7 @@ impl BenchTerminalGuard {
         let mut stdout = io::stdout();
         let _ = execute!(stdout, DisableMouseCapture);
         let _ = crossterm::queue!(stdout, LeaveAlternateScreen, cursor::Show);
-        let _ = stdout.write_all(DECAWM_ON);
+        let _ = enable_autowrap(&mut stdout);
         let _ = stdout.flush();
         let _ = terminal::disable_raw_mode();
     }
@@ -150,7 +147,7 @@ fn run_benchmark(terminal: &mut BenchTerminal, config: &BenchConfig) -> io::Resu
     loop {
         let frame_start = Instant::now();
         let mut cells_drawn: u64 = 0;
-        terminal.backend_mut().write_all(DECAWM_OFF)?;
+        disable_autowrap(terminal.backend_mut())?;
         terminal.draw(|frame| {
             cells_drawn = draw_frame(frame, tick, &stats, &mut noise, config);
         })?;
