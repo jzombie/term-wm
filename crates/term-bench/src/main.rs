@@ -120,7 +120,9 @@ fn run_benchmark(stdout: &mut Stdout, config: &BenchConfig) -> io::Result<BenchS
     loop {
         let frame_start = Instant::now();
         let (cols, rows) = terminal::size()?;
-        let area = Rect::new(0, 0, cols, rows);
+        // Layout at the usable width so cells_drawn counts only
+        // painted columns; the serializer still gets physical cols.
+        let area = Rect::new(0, 0, WrapPolicy::production().usable_cols(cols), rows);
         let resized = buffer.area != area;
         if resized {
             buffer.resize(area);
@@ -131,7 +133,7 @@ fn run_benchmark(stdout: &mut Stdout, config: &BenchConfig) -> io::Result<BenchS
             stdout,
             &BufferGrid(&buffer),
             area.height,
-            area.width,
+            cols,
             resized,
             &mut cache,
             WrapPolicy::production(),

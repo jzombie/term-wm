@@ -79,16 +79,15 @@ pub enum WrapPolicy {
     /// Lazy-wrap hosts: rebuild the receiver's pending-wrap latch by
     /// re-printing the boundary cell when the cursor sits at the margin.
     Lazy,
-    /// Eager-wrap / classic-conhost hosts: after each write into the
-    /// terminal's final column, emit [`EAGER_WRAP_CLEAR`] (`CSI D`, CR,
-    /// and [`DECAWM_OFF`]) to clear the pending wrap conhost leaves
-    /// behind (its CUP handling does not clear it, displacing the next
-    /// row's first printable character to the last column), clamp the
-    /// cursor via CUP without re-printing, and emit row segments
-    /// bottom-to-top so a ConPTY buffer cursor never rests at the
-    /// start of the row below a just-filled (wrapped) row when a
-    /// mid-frame paint lands during a repaint flood.
-    EagerClear,
+    /// Eager-wrap / classic-conhost hosts: never print into the
+    /// terminal's final column (paint at most `cols - 1` columns and
+    /// blank the final column with erase-to-EOL), so no row ever
+    /// enters the pending-wrap/wrapped state these hosts fail to
+    /// clear on CUP, which would displace the next row's first
+    /// printable character to the last column. Row segments emit
+    /// bottom-to-top, and the cursor clamps via CUP without
+    /// re-printing.
+    EagerMargin,
 }
 
 impl WrapPolicy {
@@ -96,21 +95,26 @@ impl WrapPolicy {
     /// eager-wrap treatment, all others lazy-wrap reconstruction.
     pub const fn production() -> Self {
         if cfg!(windows) {
-            Self::EagerClear
+            Self::EagerMargin
         } else {
             Self::Lazy
         }
     }
-}
 
-/// Canonical eager-wrap clearing sequence emitted immediately after a
-/// write into the terminal's final column: cursor-backward-one
-/// (`CSI D`), carriage return, then [`DECAWM_OFF`]. `CSI D` and CR are
-/// DEC resetting operations that clear pending wrap on hosts whose CUP
-/// handling leaves it set (CR is the legacy conhost path). This is the
-/// single definition every renderer and downstream test must use; do
-/// not hardcode the constituent bytes elsewhere.
-pub const EAGER_WRAP_CLEAR: &[u8] = b"\x1b[D\r\x1b[?7l";
+    /// Columns layout and PTY sizing may occupy on a terminal of
+    /// physical width `cols`. Upstream producers size buffers, panes,
+    /// and PTYs to this width so nothing interactive lands in the
+    /// final column the serializer leaves blank; the serializer
+    /// itself still receives the physical width so it can erase that
+    /// column. A 1-column terminal yields 0 under [`Self::EagerMargin`]
+    /// (nothing can paint without entering pending wrap).
+    pub const fn usable_cols(self, cols: u16) -> u16 {
+        match self {
+            Self::Lazy => cols,
+            Self::EagerMargin => cols.saturating_sub(1),
+        }
+    }
+}
 
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
@@ -124,5 +128,16 @@ mod tests {
         let mut expected = super::DECAWM_OFF.to_vec();
         expected.extend_from_slice(super::DECAWM_ON);
         assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn usable_cols_matches_policy() {
+        use super::WrapPolicy;
+        assert_eq!(WrapPolicy::Lazy.usable_cols(0), 0);
+        assert_eq!(WrapPolicy::Lazy.usable_cols(1), 1);
+        assert_eq!(WrapPolicy::Lazy.usable_cols(80), 80);
+        assert_eq!(WrapPolicy::EagerMargin.usable_cols(0), 0);
+        assert_eq!(WrapPolicy::EagerMargin.usable_cols(1), 0);
+        assert_eq!(WrapPolicy::EagerMargin.usable_cols(80), 79);
     }
 }

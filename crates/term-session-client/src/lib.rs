@@ -91,6 +91,16 @@ const BRACKETED_PASTE_OVERHEAD: usize = 12;
 const MIN_TERM_COLS: u16 = 2;
 const MIN_TERM_ROWS: u16 = 2;
 
+/// PTY/parser width for a physical terminal width: the wrap policy's
+/// usable width (one column narrower under EagerMargin, so in-session
+/// applications lay out for exactly the painted columns), clamped to
+/// the minimum grid. The renderer still targets the physical width.
+fn session_usable_cols(physical_cols: u16) -> u16 {
+    WrapPolicy::production()
+        .usable_cols(physical_cols)
+        .max(MIN_TERM_COLS)
+}
+
 /// Heuristic seed geometry when the terminal size cannot be queried (headless
 /// CI, redirected/`/dev/null` stdio). Overridden by the real attached geometry
 /// at render time; the server clamps to the smallest size across clients.
@@ -438,6 +448,7 @@ pub fn run_session(
         Ok((c, r)) => (c.max(MIN_TERM_COLS), r.max(MIN_TERM_ROWS)),
         Err(_) => (FALLBACK_TERM_COLS, FALLBACK_TERM_ROWS),
     };
+    let session_cols = session_usable_cols(term_cols);
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "unknown".to_string());
@@ -480,7 +491,7 @@ pub fn run_session(
             &*client,
             SpawnRequest {
                 cmd,
-                cols: term_cols,
+                cols: session_cols,
                 rows: term_rows,
                 cwd: launch_cwd,
             },
@@ -561,7 +572,7 @@ pub fn run_session(
         1u64,
         Some(client.clone()),
         rt.handle().clone(),
-        term_cols,
+        session_cols,
         term_rows,
         push_rx.clone(),
         input_writer,
@@ -682,12 +693,15 @@ pub fn run_session(
     // returning (or rebinding to another channel) drops it, so the next
     // attach repaints fully.
     let mut render_cache = RenderCache::new();
+    // Physical target width for the serializer (parser/PTY geometry is
+    // usable width); updated on local resize events.
+    let mut local_cols = term_cols;
     {
         let parser = pane.shared_parser();
         let parser = parser.lock().unwrap_or_else(|e| e.into_inner());
         let screen = parser.screen();
-        let (rows, cols) = screen.size();
-        render_frame(&mut out, screen, rows, cols, false, &mut render_cache)?;
+        let (rows, _screen_cols) = screen.size();
+        render_frame(&mut out, screen, rows, local_cols, false, &mut render_cache)?;
     }
 
     let mut pending_input: Option<Event> = None;
@@ -856,9 +870,10 @@ pub fn run_session(
                     }
                 }
                 Event::Resize(w, h) => {
+                    local_cols = w.max(MIN_TERM_COLS);
                     let size = PtySize {
                         rows: h,
-                        cols: w,
+                        cols: session_usable_cols(w),
                         pixel_width: 0,
                         pixel_height: 0,
                     };
@@ -889,12 +904,12 @@ pub fn run_session(
             let parser = pane.shared_parser();
             let parser = parser.lock().unwrap_or_else(|e| e.into_inner());
             let screen = parser.screen();
-            let (rows, cols) = screen.size();
+            let (rows, _screen_cols) = screen.size();
             render_frame(
                 &mut out,
                 screen,
                 rows,
-                cols,
+                local_cols,
                 clear_display,
                 &mut render_cache,
             )?;
@@ -1572,9 +1587,12 @@ mod tests {
     }
 
     #[test]
-    fn render_frame_eager_clear_clamps_cursor_without_reprint() {
-        // Eager-wrap policy: no boundary-cell re-print, cursor clamped
-        // to the final column via CUP instead of latching pending wrap.
+    fn render_frame_eager_margin_clamps_cursor_without_reprint() {
+        // Eager-margin policy: the final column glyph never prints (the
+        // final column is erased in place), and the cursor clamps to
+        // the last painted column via CUP instead of latching pending
+        // wrap, re-printing the boundary cell, or parking in the erased
+        // final column.
         let mut inner = term_wm_vt100::Parser::new(1, 4, 0);
         inner.process(b"ABCD");
         assert_eq!(inner.screen().cursor_position(), (0, 4));
@@ -1587,42 +1605,47 @@ mod tests {
             4,
             false,
             &mut cache,
-            WrapPolicy::EagerClear,
+            WrapPolicy::EagerMargin,
         )
         .expect("render");
-        assert_eq!(
-            frame
-                .windows(b"D\x1b[D".len())
-                .filter(|w| *w == b"D\x1b[D")
-                .count(),
-            1,
-            "boundary cell must be painted once, never re-printed (the second \
-             D byte is the clearing backward step itself): {:?}",
+        assert!(
+            !frame.contains(&b'D'),
+            "final column glyph must never print: {:?}",
             String::from_utf8_lossy(&frame)
         );
         assert!(
-            frame.windows(b"\x1b[1;4H".len()).any(|w| w == b"\x1b[1;4H"),
-            "trailer must clamp the cursor to the final column via CUP: {:?}",
+            !frame.windows(b"\x1b[D".len()).any(|w| w == b"\x1b[D"),
+            "no backward clearing step may appear: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        assert!(
+            frame.windows(b"\x1b[1;3H".len()).any(|w| w == b"\x1b[1;3H"),
+            "trailer must clamp the cursor to the last painted column (1;3) via CUP: {:?}",
             String::from_utf8_lossy(&frame)
         );
         let mut outer = term_wm_vt100::Parser::new(1, 4, 0);
         outer.process(&frame);
-        assert_eq!(outer.screen().contents(), "ABCD");
+        assert_eq!(outer.screen().cell(0, 0).expect("cell").contents(), "A");
+        assert_eq!(outer.screen().cell(0, 1).expect("cell").contents(), "B");
+        assert_eq!(outer.screen().cell(0, 2).expect("cell").contents(), "C");
+        assert_eq!(
+            outer.screen().cell(0, 3).expect("cell").contents(),
+            "",
+            "final column must stay blank under the eager margin"
+        );
         assert_eq!(
             outer.screen().cursor_position(),
-            (0, 3),
-            "cursor must clamp to the final column without latching pending wrap",
+            (0, 2),
+            "cursor must clamp to the last painted column without latching pending wrap",
         );
     }
 
     #[test]
-    fn render_frame_eager_clear_clears_pending_wrap_between_rows() {
-        // Eager-wrap/conhost policy on a 2x4 grid: each row fills the
-        // final column, and its pending wrap must clear immediately
-        // after the final glyph, or conhost displaces the next row's
-        // first glyph to the last column. Segments emit bottom-to-top
-        // (row 1 before row 0) on eager-clear hosts. Glyphs still print
-        // exactly once.
+    fn render_frame_eager_margin_leaves_final_column_blank() {
+        // Eager-margin policy on a 2x4 grid: neither row prints into
+        // the final column, so neither row enters pending wrap and no
+        // next-row first glyph can be displaced to the last column.
+        // Segments emit bottom-to-top (row 1 before row 0).
         let mut inner = term_wm_vt100::Parser::new(2, 4, 0);
         inner.process(b"\x1b[41mABCD\r\nEFGH\x1b[0m");
         let mut frame: Vec<u8> = Vec::new();
@@ -1634,24 +1657,22 @@ mod tests {
             4,
             false,
             &mut cache,
-            WrapPolicy::EagerClear,
+            WrapPolicy::EagerMargin,
         )
         .expect("render");
-        let d_clear_seq: Vec<u8> = [b"D".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
-        assert_eq!(
-            frame
-                .windows(d_clear_seq.len())
-                .filter(|w| *w == d_clear_seq.as_slice())
-                .count(),
-            1,
-            "row 0 final glyph must print once, immediately followed by the \
-             shared eager-wrap clearing sequence: {:?}",
+        // The red background splits each row payload with SGR sequences,
+        // so glyphs are verified by round trip below; here the final
+        // column glyph D must be absent entirely (no sequence uses D).
+        assert!(
+            !frame.contains(&b'D'),
+            "row 0 final column glyph must never print: {:?}",
             String::from_utf8_lossy(&frame)
         );
-        let clear_pos = frame
-            .windows(d_clear_seq.len())
-            .position(|w| w == d_clear_seq.as_slice())
-            .expect("clearing step after row 0 final glyph");
+        assert!(
+            !frame.windows(b"\x1b[D".len()).any(|w| w == b"\x1b[D") && !frame.contains(&b'\r'),
+            "no wrap-clearing bytes may appear: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
         let row2_cup = frame
             .windows(b"\x1b[2;1H".len())
             .position(|w| w == b"\x1b[2;1H")
@@ -1661,30 +1682,34 @@ mod tests {
             .position(|w| w == b"\x1b[1;1H")
             .expect("row 0 CUP");
         let e_pos = frame.windows(1).position(|w| w == b"E").expect("E glyph");
-        let h_clear_seq: Vec<u8> = [b"H".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
-        let h_clear_pos = frame
-            .windows(h_clear_seq.len())
-            .position(|w| w == h_clear_seq.as_slice())
-            .expect("clearing step after row 1 final glyph");
+        let g_pos = frame.windows(1).position(|w| w == b"G").expect("G glyph");
         assert!(
-            row2_cup < e_pos
-                && e_pos < h_clear_pos
-                && h_clear_pos < row1_cup
-                && row1_cup < clear_pos,
-            "eager-clear segments must emit bottom-to-top: {:?}",
+            row2_cup < e_pos && e_pos < g_pos && g_pos < row1_cup,
+            "eager-margin segments must emit bottom-to-top: {:?}",
             String::from_utf8_lossy(&frame)
         );
         let mut outer = term_wm_vt100::Parser::new(2, 4, 0);
         outer.process(&frame);
+        assert_eq!(outer.screen().cell(0, 0).expect("cell").contents(), "A");
+        assert_eq!(outer.screen().cell(0, 1).expect("cell").contents(), "B");
+        assert_eq!(outer.screen().cell(0, 2).expect("cell").contents(), "C");
         assert_eq!(
-            outer.screen().contents(),
-            "ABCD\nEFGH",
-            "both rows must survive the round trip with glyphs intact"
+            outer.screen().cell(0, 3).expect("cell").contents(),
+            "",
+            "row 0 final column must stay blank"
+        );
+        assert_eq!(outer.screen().cell(1, 0).expect("cell").contents(), "E");
+        assert_eq!(outer.screen().cell(1, 1).expect("cell").contents(), "F");
+        assert_eq!(outer.screen().cell(1, 2).expect("cell").contents(), "G");
+        assert_eq!(
+            outer.screen().cell(1, 3).expect("cell").contents(),
+            "",
+            "row 1 final column must stay blank"
         );
         assert_eq!(
             outer.screen().cursor_position(),
-            (1, 3),
-            "cursor must clamp to the final column without a re-print"
+            (1, 2),
+            "cursor must clamp to the last painted column without a re-print"
         );
     }
 

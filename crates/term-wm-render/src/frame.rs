@@ -6,7 +6,7 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use crate::{DECAWM_OFF, DECAWM_ON, EAGER_WRAP_CLEAR, WrapPolicy};
+use crate::{DECAWM_OFF, DECAWM_ON, WrapPolicy};
 
 // Opens every paint: synchronized-output begin, cursor hidden, SGR reset.
 const FRAME_BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[0m";
@@ -100,7 +100,7 @@ pub struct FrameCache {
     /// Cursor position and visibility at the last paint; part of the diff key
     /// so cursor-only movement emits a minimal paint.
     last_cursor: ((u16, u16), bool),
-    /// A non-settle paint committed under `EagerClear` since the last
+    /// A non-settle paint committed under `EagerMargin` since the last
     /// settle repair (or `reset`); arms `prepare_idle_settle`.
     dirty_since_settle: bool,
     /// The next committed paint is a settle repair: it must not re-arm
@@ -152,7 +152,7 @@ impl FrameCache {
     /// repaint flood can leave a row displaced on the host while the
     /// snapshot is correct, and the diff would then suppress its repair
     /// indefinitely. When at least [`SETTLE_QUIET`] elapsed since the
-    /// last committed EagerClear paint, forget the snapshot and mark
+    /// last committed EagerMargin paint, forget the snapshot and mark
     /// the next paint as the settle repair (which does not re-arm).
     /// Returns `false` unconditionally for [`WrapPolicy::Lazy`] and
     /// whenever nothing is pending or output is still active, so idle
@@ -161,7 +161,7 @@ impl FrameCache {
     /// `RenderTarget::settle_idle`); the quiet gate makes frequent
     /// calls harmless no-ops.
     pub fn prepare_idle_settle(&mut self, policy: WrapPolicy, now: Instant) -> bool {
-        if !matches!(policy, WrapPolicy::EagerClear) || !self.dirty_since_settle {
+        if !matches!(policy, WrapPolicy::EagerMargin) || !self.dirty_since_settle {
             return false;
         }
         let quiet = self
@@ -181,7 +181,7 @@ impl FrameCache {
     /// timeout so they wake when the quiet window expires instead of
     /// sleeping past it.
     pub fn time_until_settle(&self, policy: WrapPolicy, now: Instant) -> Option<Duration> {
-        if !matches!(policy, WrapPolicy::EagerClear) || !self.dirty_since_settle {
+        if !matches!(policy, WrapPolicy::EagerMargin) || !self.dirty_since_settle {
             return None;
         }
         let at = self.last_paint_at?;
@@ -288,7 +288,7 @@ fn render_row_bytes<G: FrameGrid + ?Sized>(
     row: u16,
     render_cols: u16,
     cols: u16,
-    clear_pending_after_last_column: bool,
+    eager_margin: bool,
     scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     scratch.extend_from_slice(SGR_RESET);
@@ -317,28 +317,22 @@ fn render_row_bytes<G: FrameGrid + ?Sized>(
             active_style = style;
         }
 
-        if contents.is_empty() {
+        // Eager-margin hosts never print into the final column (see
+        // [`WrapPolicy::EagerMargin`]); a wide glyph straddling the
+        // margin boundary would occupy it, so it degrades to a space
+        // and ends the row.
+        let crosses_margin = eager_margin && col.saturating_add(width) > render_cols;
+        if contents.is_empty() || crosses_margin {
             scratch.push(b' ');
         } else {
             scratch.extend_from_slice(contents.as_bytes());
         }
 
-        // Eager-wrap hosts: clear any pending wrap left by printing into
-        // the terminal's final column (see [`WrapPolicy::EagerClear`])
-        // immediately, inside this row, before the next row paints. The
-        // next segment CUPs absolutely, so the backward step and carriage
-        // return have no visible effect. Both are DEC resetting
-        // operations; CR is also the legacy conhost path that resets
-        // its delayed-EOL-wrap flag on inbox builds whose CSI cursor
-        // movements do not.
-        if clear_pending_after_last_column
-            && render_cols == cols
-            && col.saturating_add(width) >= render_cols
-        {
-            scratch.extend_from_slice(EAGER_WRAP_CLEAR);
-        }
-
-        col = col.saturating_add(width);
+        col = if crosses_margin {
+            render_cols
+        } else {
+            col.saturating_add(width)
+        };
     }
 
     // Trailing margin clear, only when the target viewport extends past the
@@ -382,7 +376,7 @@ fn render_row_bytes<G: FrameGrid + ?Sized>(
 /// into the final column with DECAWM on. SGR resets are non-motion
 /// sequences and preserve the latch. DECAWM mode itself persists across
 /// CUP, so the single ?7h below covers the reconstruction too. Callers
-/// pass `reconstruct_pending_wrap: false` under [`WrapPolicy::EagerClear`].
+/// pass `reconstruct_pending_wrap: false` under [`WrapPolicy::EagerMargin`].
 #[allow(clippy::too_many_arguments)]
 fn append_cursor_trailer<G: FrameGrid + ?Sized>(
     buf: &mut Vec<u8>,
@@ -393,6 +387,7 @@ fn append_cursor_trailer<G: FrameGrid + ?Sized>(
     rows: u16,
     cols: u16,
     reconstruct_pending_wrap: bool,
+    eager_margin: bool,
 ) -> io::Result<()> {
     buf.extend_from_slice(DECAWM_ON);
     buf.extend_from_slice(SGR_RESET);
@@ -460,7 +455,15 @@ fn append_cursor_trailer<G: FrameGrid + ?Sized>(
         buf.extend_from_slice(SGR_RESET);
     } else {
         let cup_row = cur_row.min(rows.saturating_sub(1));
-        let cup_col = cur_col.min(cols.saturating_sub(1));
+        // EagerMargin leaves the final column blank, so the cursor
+        // clamps to the last painted column instead of parking in the
+        // erased margin.
+        let cup_limit = if eager_margin {
+            render_cols.saturating_sub(1)
+        } else {
+            cols.saturating_sub(1)
+        };
+        let cup_col = cur_col.min(cup_limit);
         write!(
             buf,
             "\x1b[{};{}H",
@@ -521,15 +524,18 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     now: Instant,
 ) -> io::Result<bool> {
     let reconstruct_pending_wrap = matches!(policy, WrapPolicy::Lazy);
-    let clear_pending_after_last_column = matches!(policy, WrapPolicy::EagerClear);
+    let eager_margin = matches!(policy, WrapPolicy::EagerMargin);
 
     // Truncate the inner grid to the target viewport (issue #115): when a
     // nested grid is wider than the outer window, emitting past the outer
     // width would clamp excess cells into the margin column of the receiving
-    // parser and duplicate the boundary color there.
+    // parser and duplicate the boundary color there. Eager-margin hosts
+    // additionally leave the final column unprinted (blanked by the
+    // trailing erase in `render_row_bytes`), so no row enters pending
+    // wrap on hosts that fail to clear it on CUP.
     let (inner_rows, inner_cols) = grid.size();
     let render_rows = inner_rows.min(rows);
-    let render_cols = inner_cols.min(cols);
+    let render_cols = inner_cols.min(policy.usable_cols(cols));
 
     // A geometry change (target or inner) or an explicit clear invalidates the
     // snapshot: repaint everything through the same unified path below. An
@@ -560,8 +566,8 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     // full-frame copy. `full` forces every row through (never compare against
     // the zeroed hashes, which a real payload could theoretically match).
     //
-    // Paint bottom-to-top under EagerClear so ConPTY never sees CUP to
-    // the row below a just-filled row mid-frame (microsoft/terminal #17270).
+    // Paint bottom-to-top under EagerMargin (mid-frame paint guard,
+    // microsoft/terminal #17270).
     cache.segments.clear();
     let mut render_one_row = |row: u16| -> io::Result<()> {
         cache.scratch.clear();
@@ -571,7 +577,7 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
                 row,
                 render_cols,
                 cols,
-                clear_pending_after_last_column,
+                eager_margin,
                 &mut cache.scratch,
             )?;
         } else {
@@ -588,7 +594,7 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
         }
         Ok(())
     };
-    if clear_pending_after_last_column {
+    if eager_margin {
         for row in (0..rows).rev() {
             render_one_row(row)?;
         }
@@ -623,6 +629,7 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
         rows,
         cols,
         reconstruct_pending_wrap,
+        eager_margin,
     )?;
     if grid.hide_cursor() {
         cache.frame_buf.extend_from_slice(CURSOR_HIDE_SEQ);
@@ -637,7 +644,7 @@ pub(crate) fn render_frame_at<W: Write + ?Sized, G: FrameGrid + ?Sized>(
     cache.last_paint_at = Some(now);
     if cache.settling {
         cache.settling = false;
-    } else if clear_pending_after_last_column {
+    } else if eager_margin {
         cache.dirty_since_settle = true;
     }
     Ok(true)
@@ -743,18 +750,36 @@ mod tests {
 
     impl FrameGrid for TestGrid {
         fn size(&self) -> (u16, u16) {
-            let cols = self.rows.first().map_or(0, |row| row.len() as u16);
+            // Display width (char columns, wide chars counting 2), like
+            // a real grid; ASCII rows are unaffected.
+            let cols = self.rows.first().map_or(0, |row| {
+                row.chars()
+                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as u16)
+                    .sum()
+            });
             (self.rows.len() as u16, cols)
         }
 
         fn cell(&self, row: u16, col: u16) -> Option<FrameCell<'_>> {
             let text = self.rows.get(row as usize)?;
-            let symbol = text.get(col as usize..col as usize + 1)?;
-            Some(FrameCell {
-                symbol,
-                width: 1,
-                style: FrameStyle::default(),
-            })
+            // Display-column addressing: walk chars accumulating widths
+            // so a wide glyph is returned at its starting column.
+            let mut cur: u16 = 0;
+            for (byte_idx, ch) in text.char_indices() {
+                let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
+                if cur == col {
+                    return Some(FrameCell {
+                        symbol: &text[byte_idx..byte_idx + ch.len_utf8()],
+                        width: width.max(1),
+                        style: FrameStyle::default(),
+                    });
+                }
+                cur = cur.saturating_add(width);
+                if cur > col {
+                    return None; // continuation column of a wide glyph
+                }
+            }
+            None
         }
 
         fn cursor_position(&self) -> (u16, u16) {
@@ -813,10 +838,12 @@ mod tests {
     }
 
     #[test]
-    fn eager_clear_clears_pending_wrap_between_rows() {
-        // Each row fills the final column; its final glyph must be
-        // followed immediately by the clearing step, and eager-clear
-        // segments emit bottom-to-top (row 1 before row 0).
+    fn eager_margin_never_prints_final_column() {
+        // Eager-margin hosts paint at most cols - 1 columns: final
+        // column glyphs (D, H) never print, the final column is blanked
+        // by erase-to-EOL inside each row segment instead, and segments
+        // emit bottom-to-top (row 1 before row 0). No row enters the
+        // pending-wrap state these hosts fail to clear on CUP.
         let grid = grid(&["ABCD", "EFGH"], (0, 0));
         let mut writer = CountingWriter::default();
         let mut cache = FrameCache::new();
@@ -827,24 +854,60 @@ mod tests {
             4,
             false,
             &mut cache,
-            WrapPolicy::EagerClear,
+            WrapPolicy::EagerMargin,
         )
         .unwrap();
         assert!(painted);
         let bytes = writer.flushed();
         let text = String::from_utf8_lossy(&bytes);
-        assert_eq!(
-            bytes
-                .windows(b"D\x1b[D\r\x1b[?7l".len())
-                .filter(|w| *w == b"D\x1b[D\r\x1b[?7l")
-                .count(),
-            1,
-            "row 0 final glyph must be followed by the clearing step: {text:?}"
+        // Margin sanitation splits each payload (erase, then the last
+        // painted glyph), so ABC/EFG never appear contiguously; the
+        // last painted glyph is instead followed by the margin CUP.
+        assert!(
+            bytes.windows(b"AB".len()).any(|w| w == b"AB"),
+            "row 0 margin-limited payload must print: {text:?}"
         );
-        let clear_pos = bytes
-            .windows(b"D\x1b[D\r\x1b[?7l".len())
-            .position(|w| w == b"D\x1b[D\r\x1b[?7l")
-            .expect("clearing step after D");
+        assert!(
+            bytes.windows(b"EF".len()).any(|w| w == b"EF"),
+            "row 1 margin-limited payload must print: {text:?}"
+        );
+        assert!(
+            bytes
+                .windows(b"C\x1b[1;4H".len())
+                .any(|w| w == b"C\x1b[1;4H"),
+            "row 0 last painted glyph must print before the margin erase: {text:?}"
+        );
+        assert!(
+            bytes
+                .windows(b"G\x1b[2;4H".len())
+                .any(|w| w == b"G\x1b[2;4H"),
+            "row 1 last painted glyph must print before the margin erase: {text:?}"
+        );
+        assert!(
+            !bytes.windows(b"ABCD".len()).any(|w| w == b"ABCD"),
+            "row 0 final column glyph must never print: {text:?}"
+        );
+        assert!(
+            !bytes.windows(b"EFGH".len()).any(|w| w == b"EFGH"),
+            "row 1 final column glyph must never print: {text:?}"
+        );
+        assert!(
+            !bytes.contains(&b'D'),
+            "no final column glyph or CSI D may appear: {text:?}"
+        );
+        assert!(
+            !bytes.contains(&b'\r'),
+            "no carriage return may appear: {text:?}"
+        );
+        for row_cup in [
+            b"\x1b[1;4H\x1b[0m\x1b[K".as_slice(),
+            b"\x1b[2;4H\x1b[0m\x1b[K".as_slice(),
+        ] {
+            assert!(
+                bytes.windows(row_cup.len()).any(|w| w == row_cup),
+                "final column must be erased in place, not printed: {text:?}"
+            );
+        }
         let row2_cup = bytes
             .windows(b"\x1b[2;1H".len())
             .position(|w| w == b"\x1b[2;1H")
@@ -854,29 +917,22 @@ mod tests {
             .position(|w| w == b"\x1b[1;1H")
             .expect("row 1 CUP");
         let e_pos = bytes.windows(1).position(|w| w == b"E").expect("E glyph");
-        // Eager-clear hosts paint bottom-to-top: row 1's segment (CUP,
-        // glyphs, clearing step) lands before row 0's segment, so the
-        // buffer cursor never rests at the start of the row below a
+        let g_pos = bytes.windows(1).position(|w| w == b"G").expect("G glyph");
+        // Bottom-to-top: row 1's segment lands before row 0's segment, so
+        // the buffer cursor never rests at the start of the row below a
         // just-filled row when a paint lands mid-frame.
-        let h_clear_pos = bytes
-            .windows(b"H\x1b[D\r\x1b[?7l".len())
-            .position(|w| w == b"H\x1b[D\r\x1b[?7l")
-            .expect("clearing step after H");
         assert!(
-            row2_cup < e_pos
-                && e_pos < h_clear_pos
-                && h_clear_pos < row1_cup
-                && row1_cup < clear_pos,
-            "eager-clear segments must emit bottom-to-top: {text:?}"
+            row2_cup < e_pos && e_pos < g_pos && g_pos < row1_cup,
+            "eager-margin segments must emit bottom-to-top: {text:?}"
         );
         assert_eq!(writer.flush_count(), 1, "one frame, one flush");
         assert!(writer.pending().is_empty(), "no bytes left unflushed");
     }
 
     #[test]
-    fn eager_clear_emits_no_backward_step_without_final_column_write() {
+    fn eager_margin_emits_no_backward_step_on_narrower_rows() {
         // Content narrower than the target never touches the final
-        // column of the terminal, so no clearing step may appear.
+        // column of the terminal, so no backward step may appear.
         let grid = grid(&["AB", "EF"], (0, 0));
         let mut writer = CountingWriter::default();
         let mut cache = FrameCache::new();
@@ -887,7 +943,7 @@ mod tests {
             4,
             false,
             &mut cache,
-            WrapPolicy::EagerClear,
+            WrapPolicy::EagerMargin,
         )
         .unwrap();
         let bytes = writer.flushed();
@@ -898,13 +954,82 @@ mod tests {
         );
         assert!(
             !bytes.contains(&b'\r'),
-            "no part of EAGER_WRAP_CLEAR may leak on narrower rows: {:?}",
+            "no wrap-clearing bytes may leak on narrower rows: {:?}",
             String::from_utf8_lossy(&bytes)
         );
     }
 
     #[test]
-    fn eager_clear_idle_settle_repaints_once_after_quiet() {
+    fn eager_margin_wide_glyph_crossing_margin_degrades_to_space() {
+        // Width-2 glyph at col 2 on a 1x4 grid (render_cols == 3): it
+        // would occupy the final column, so it degrades to a space in
+        // the last painted column and the row ends; the final column
+        // is erased, never printed into.
+        let grid = grid(&["AB\u{4e2d}"], (0, 0));
+        let mut writer = CountingWriter::default();
+        let mut cache = FrameCache::new();
+        let painted = render_frame(
+            &mut writer,
+            &grid,
+            1,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::EagerMargin,
+        )
+        .unwrap();
+        assert!(painted);
+        let bytes = writer.flushed();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !bytes
+                .windows("\u{4e2d}".len())
+                .any(|w| w == "\u{4e2d}".as_bytes()),
+            "wide glyph crossing the margin must never print: {text:?}"
+        );
+        assert!(
+            bytes
+                .windows(b"\x1b[K \x1b[1;4H\x1b[0m\x1b[K".len())
+                .any(|w| w == b"\x1b[K \x1b[1;4H\x1b[0m\x1b[K"),
+            "space must fill the last painted column, then erase the final column: {text:?}"
+        );
+    }
+
+    #[test]
+    fn eager_margin_single_column_terminal_paints_nothing() {
+        // cols == 1 gives render_cols == 0: the row loop never runs,
+        // zero printable glyphs are emitted, and only the trailing
+        // erase of the sole column appears.
+        let grid = grid(&["A"], (0, 0));
+        let mut writer = CountingWriter::default();
+        let mut cache = FrameCache::new();
+        let painted = render_frame(
+            &mut writer,
+            &grid,
+            1,
+            1,
+            false,
+            &mut cache,
+            WrapPolicy::EagerMargin,
+        )
+        .unwrap();
+        assert!(painted);
+        let bytes = writer.flushed();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !bytes.contains(&b'A'),
+            "no printable glyph may appear on a 1-column eager-margin terminal: {text:?}"
+        );
+        assert!(
+            bytes
+                .windows(b"\x1b[1;1H\x1b[0m\x1b[K".len())
+                .any(|w| w == b"\x1b[1;1H\x1b[0m\x1b[K"),
+            "the sole column must be erased in place: {text:?}"
+        );
+    }
+
+    #[test]
+    fn eager_margin_idle_settle_repaints_once_after_quiet() {
         // Fixed clock throughout: every stamp and query derives from
         // t0, so scheduling cannot skew the quiet window.
         let grid = grid(&["ABCD", "EFGH"], (0, 0));
@@ -918,14 +1043,14 @@ mod tests {
             4,
             false,
             &mut cache,
-            WrapPolicy::EagerClear,
+            WrapPolicy::EagerMargin,
             t0,
         )
         .unwrap();
         assert!(painted);
         // Wake-up deadline: exactly the remaining quiet window.
         assert_eq!(
-            cache.time_until_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(10)),
+            cache.time_until_settle(WrapPolicy::EagerMargin, t0 + Duration::from_millis(10)),
             Some(Duration::from_millis(90))
         );
         assert_eq!(
@@ -933,9 +1058,13 @@ mod tests {
             None
         );
         // Output still active: no settle yet.
-        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(10)));
+        assert!(
+            !cache.prepare_idle_settle(WrapPolicy::EagerMargin, t0 + Duration::from_millis(10))
+        );
         // Quiet past the settle window: armed exactly once.
-        assert!(cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(500)));
+        assert!(
+            cache.prepare_idle_settle(WrapPolicy::EagerMargin, t0 + Duration::from_millis(500))
+        );
         let before = writer.flushed().len();
         let painted = render_frame_at(
             &mut writer,
@@ -944,7 +1073,7 @@ mod tests {
             4,
             false,
             &mut cache,
-            WrapPolicy::EagerClear,
+            WrapPolicy::EagerMargin,
             t0 + Duration::from_millis(500),
         )
         .unwrap();
@@ -953,10 +1082,10 @@ mod tests {
         // The settle paint consumed the repair: no deadline remains, a
         // second idle settle arms nothing, zero bytes are emitted.
         assert_eq!(
-            cache.time_until_settle(WrapPolicy::EagerClear, t0 + Duration::from_secs(60)),
+            cache.time_until_settle(WrapPolicy::EagerMargin, t0 + Duration::from_secs(60)),
             None
         );
-        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_secs(60)));
+        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerMargin, t0 + Duration::from_secs(60)));
         let before = writer.flushed().len();
         let painted = render_frame_at(
             &mut writer,
@@ -965,7 +1094,7 @@ mod tests {
             4,
             false,
             &mut cache,
-            WrapPolicy::EagerClear,
+            WrapPolicy::EagerMargin,
             t0 + Duration::from_secs(60),
         )
         .unwrap();
@@ -993,11 +1122,11 @@ mod tests {
         assert!(painted);
         // Lazy paints never arm settle repair, on either policy query.
         assert_eq!(
-            cache.time_until_settle(WrapPolicy::EagerClear, t0 + Duration::from_millis(10)),
+            cache.time_until_settle(WrapPolicy::EagerMargin, t0 + Duration::from_millis(10)),
             None
         );
         assert!(!cache.prepare_idle_settle(WrapPolicy::Lazy, t0 + Duration::from_secs(60)));
-        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerClear, t0 + Duration::from_secs(60)));
+        assert!(!cache.prepare_idle_settle(WrapPolicy::EagerMargin, t0 + Duration::from_secs(60)));
         let before = writer.flushed().len();
         let painted = render_frame_at(
             &mut writer,

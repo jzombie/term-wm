@@ -45,6 +45,10 @@ pub struct ConsoleRenderTarget<W: Write = Stdout> {
     /// `None` resolves the live terminal size on every `draw()`.
     fixed_area: Option<Rect>,
     frame_cache: FrameCache,
+    /// Physical width from the last `draw()`, reused by idle settle
+    /// repair so the repaint matches the composed buffer without a
+    /// fresh size query.
+    last_physical_cols: u16,
     pub wrap_policy: WrapPolicy,
 }
 
@@ -130,6 +134,7 @@ impl ConsoleRenderTarget<CaptureWriter> {
             fixed_area: Some(area),
             wrap_policy: WrapPolicy::production(),
             frame_cache: FrameCache::new(),
+            last_physical_cols: area.width,
         };
         (rt, writer)
     }
@@ -152,7 +157,28 @@ impl<W: Write> ConsoleRenderTarget<W> {
             fixed_area: None,
             wrap_policy: WrapPolicy::production(),
             frame_cache: FrameCache::new(),
+            last_physical_cols: 0,
         })
+    }
+
+    /// Physical terminal size: the fixed test area, or the live
+    /// terminal query.
+    fn physical_size(&self) -> io::Result<(u16, u16)> {
+        match self.fixed_area {
+            Some(area) => Ok((area.width, area.height)),
+            None => terminal::size(),
+        }
+    }
+
+    /// Layout area at the policy's usable width, so borders, chrome,
+    /// and hitboxes align with the columns actually painted. A
+    /// 1-column terminal still lays out 1 column (the serializer
+    /// blanks it); only a 0-column report stays 0.
+    fn usable_area(&self, physical: (u16, u16)) -> Rect {
+        let (width, height) = physical;
+        let usable = self.wrap_policy.usable_cols(width);
+        let width = if width > 0 { usable.max(1) } else { 0 };
+        Rect::new(0, 0, width, height)
     }
 
     /// Settle repair at an explicit instant (tests drive a fixed clock
@@ -163,11 +189,16 @@ impl<W: Write> ConsoleRenderTarget<W> {
             return Ok(false);
         }
         let area = self.buffer.area;
+        // The serializer receives the physical width cached by the last
+        // draw (not the usable buffer width, and no fresh size query)
+        // so it erases the dead final column instead of shrinking the
+        // painted width a second time.
+        let physical_cols = self.last_physical_cols;
         let painted = term_wm_render::render_frame(
             self.session.writer_mut(),
             &BufferGrid(&self.buffer),
             area.height,
-            area.width,
+            physical_cols,
             false,
             &mut self.frame_cache,
             self.wrap_policy,
@@ -191,13 +222,9 @@ impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
     where
         F: FnOnce(&mut dyn RenderBackend),
     {
-        let area = match self.fixed_area {
-            Some(area) => area,
-            None => {
-                let (width, height) = terminal::size()?;
-                Rect::new(0, 0, width, height)
-            }
-        };
+        let physical = self.physical_size()?;
+        self.last_physical_cols = physical.0;
+        let area = self.usable_area(physical);
         let resized = self.buffer.area != area;
         if resized {
             self.buffer.resize(area);
@@ -213,11 +240,13 @@ impl<W: Write> RenderTarget for ConsoleRenderTarget<W> {
         self.buffer = backend.buffer;
         // A resize passes `clear_display` so the emitter's clear lands
         // inside the synchronized-output frame, not as a bare sequence.
+        // Physical width goes to the serializer so the dead final
+        // column is erased; the buffer itself is usable-width.
         term_wm_render::render_frame(
             self.session.writer_mut(),
             &BufferGrid(&self.buffer),
             area.height,
-            area.width,
+            physical.0,
             resized,
             &mut self.frame_cache,
             self.wrap_policy,
@@ -528,7 +557,7 @@ mod tests {
         // the quiet window elapses with no draw() call, settle_idle()
         // repaints the last composed buffer exactly once.
         let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
-        rt.wrap_policy = WrapPolicy::EagerClear;
+        rt.wrap_policy = WrapPolicy::EagerMargin;
         rt.enter().expect("enter must succeed");
         rt.draw(|backend| {
             let backend = backend
@@ -610,6 +639,7 @@ mod tests {
             fixed_area: Some(area),
             wrap_policy: WrapPolicy::production(),
             frame_cache: FrameCache::new(),
+            last_physical_cols: area.width,
         };
         assert!(rt.enter().is_err(), "enter() must fail when a write fails");
         assert!(
@@ -663,14 +693,13 @@ mod tests {
     }
 
     #[test]
-    fn draw_eager_clear_clears_pending_wrap_between_rows() {
-        // Headed path under the eager-wrap policy: row 0 writes into the
-        // final column and row 1 paints at column 0 in the SAME frame.
-        // The clearing step must land immediately after the row 0 final
-        // glyph, inside its segment; eager-clear segments emit
-        // bottom-to-top, so row 1's segment lands first.
+    fn draw_eager_margin_leaves_final_column_blank() {
+        // Headed path under the eager-margin policy: row 0 fills the
+        // final column in the buffer, but the final column glyph (X)
+        // must never print, so row 0 cannot leave pending wrap behind
+        // for row 1. Segments emit bottom-to-top, so row 1 first.
         let (mut rt, writer) = ConsoleRenderTarget::new_capturing();
-        rt.wrap_policy = WrapPolicy::EagerClear;
+        rt.wrap_policy = WrapPolicy::EagerMargin;
         rt.enter().expect("enter must succeed");
         writer.clear();
         rt.draw(|backend| {
@@ -689,11 +718,30 @@ mod tests {
         })
         .expect("draw must succeed");
         let bytes = writer.bytes();
-        let clear_seq: Vec<u8> = [b"X".as_slice(), term_wm_render::EAGER_WRAP_CLEAR].concat();
-        let clear_pos = bytes
-            .windows(clear_seq.len())
-            .position(|w| w == clear_seq.as_slice())
-            .expect("clearing step right after the row 0 final-column glyph");
+        // 78 contiguous As, then margin erase, then the 79th A in the
+        // last painted column after the erase.
+        assert!(
+            bytes.windows(78).any(|w| w == b"A".repeat(78).as_slice()),
+            "row 0 margin-limited payload must print: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !bytes.contains(&b'X'),
+            "final column glyph must never print: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            bytes
+                .windows(b"\x1b[1;80H\x1b[0m\x1b[K".len())
+                .any(|w| w == b"\x1b[1;80H\x1b[0m\x1b[K"),
+            "row 0 final column must be erased in place, not printed: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !bytes.windows(b"\x1b[D".len()).any(|w| w == b"\x1b[D") && !bytes.contains(&b'\r'),
+            "no wrap-clearing bytes may appear: {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
         let row2_cup = bytes
             .windows(b"\x1b[2;1H".len())
             .position(|w| w == b"\x1b[2;1H")
@@ -703,9 +751,13 @@ mod tests {
             .position(|w| w == b"Y")
             .map(|pos| pos.saturating_add(row2_cup))
             .expect("row 1 first glyph");
+        let row1_cup = bytes
+            .windows(b"\x1b[1;1H".len())
+            .position(|w| w == b"\x1b[1;1H")
+            .expect("row 0 CUP");
         assert!(
-            row2_cup < y_pos && y_pos < clear_pos,
-            "eager-clear segments must emit bottom-to-top with the clearing step inside the row 0 segment: {:?}",
+            row2_cup < y_pos && y_pos < row1_cup,
+            "eager-margin segments must emit bottom-to-top: {:?}",
             String::from_utf8_lossy(&bytes)
         );
         assert!(
