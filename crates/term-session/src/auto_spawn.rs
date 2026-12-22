@@ -429,7 +429,12 @@ mod tests {
                 term_wm_config::build_identity::default_generation_suffix()
             )
         );
-        assert_eq!(gw.namespace, term_wm_config::GATEWAY_NAMESPACE);
+        // Namespace carries `<ns>/<user>`, matching `parse_gateway`'s split
+        // of the Display form at its last `/`.
+        assert_eq!(
+            gw.namespace,
+            format!("{}/tester", term_wm_config::GATEWAY_NAMESPACE)
+        );
     }
 
     #[test]

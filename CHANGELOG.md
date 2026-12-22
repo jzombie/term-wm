@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 ### Fixed
 
+- term-wm now starts on accounts whose username contains spaces, dots, or non-ASCII characters, instead of failing at startup with "Gateway exited during startup".
 - On Windows, frame content no longer wraps to the opposite side of the terminal when a row touches the last column.
 
 ### Changed
