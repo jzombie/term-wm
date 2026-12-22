@@ -1967,6 +1967,16 @@ dependencies = [
 [[package]]
 name = "muxio-core"
 version = "0.17.5-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b7252223acff5c01fe65f39d38930baf9167f88352a5e8c7c9582846d381fd4"
+dependencies = [
+ "once_cell",
+ "tracing",
+]
+
+[[package]]
+name = "muxio-core"
+version = "0.18.0-alpha"
 dependencies = [
  "once_cell",
  "tracing",
@@ -1976,6 +1986,17 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service"
 version = "0.17.5-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e635752d689f6cf9526f5cc9dd4cd5ea19c53f54e2f2e25a9a65b80519141c3"
+dependencies = [
+ "bitcode",
+ "num_enum",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "muxio-rpc-service"
+version = "0.18.0-alpha"
 dependencies = [
  "bitcode",
  "num_enum",
@@ -1985,11 +2006,25 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service-caller"
 version = "0.17.5-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "406ffc0e7003a14e3f9e9475c17c52ca5412191ee14889e9246ddc22b4f4b6b7"
 dependencies = [
  "async-trait",
  "futures",
- "muxio-core",
- "muxio-rpc-service",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service 0.17.5-alpha",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "muxio-rpc-service-caller"
+version = "0.18.0-alpha"
+dependencies = [
+ "async-trait",
+ "futures",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
@@ -1997,13 +2032,27 @@ dependencies = [
 [[package]]
 name = "muxio-rpc-service-endpoint"
 version = "0.17.5-alpha"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b55fa2f501a909b3e5885dd8e865c0aea295093c16b893576e319f7b81dcb99c"
+dependencies = [
+ "async-trait",
+ "bitcode",
+ "futures",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service 0.17.5-alpha",
+ "tracing",
+]
+
+[[package]]
+name = "muxio-rpc-service-endpoint"
+version = "0.18.0-alpha"
 dependencies = [
  "async-trait",
  "bitcode",
  "bytes",
  "futures",
- "muxio-core",
- "muxio-rpc-service",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
@@ -2016,55 +2065,55 @@ checksum = "9e39b254cca5072190b12f81b907b4c7ef16cd24491e67dc5d880d5e0590b157"
 dependencies = [
  "async-trait",
  "futures-executor",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service 0.17.5-alpha",
+ "muxio-rpc-service-caller 0.17.5-alpha",
+ "muxio-rpc-service-endpoint 0.17.5-alpha",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "muxio-tokio-mpsc-adapter"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 dependencies = [
  "async-trait",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "muxio-tokio-rpc-ipc-client"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
  "interprocess",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "muxio-tokio-rpc-ipc-server"
-version = "0.17.5-alpha"
+version = "0.18.0-alpha"
 dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
  "interprocess",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "tokio",
  "tracing",
 ]
@@ -2359,8 +2408,8 @@ dependencies = [
  "futures-executor",
  "indoc",
  "lexopt",
- "muxio-core",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.17.5-alpha",
+ "muxio-rpc-service-endpoint 0.17.5-alpha",
  "muxio-sync-rpc-server",
  "oxdock-core",
  "oxdock-diagnostics",
@@ -3732,7 +3781,7 @@ dependencies = [
  "hostname",
  "interprocess",
  "libc",
- "muxio-core",
+ "muxio-core 0.18.0-alpha",
  "muxio-tokio-mpsc-adapter",
  "muxio-tokio-rpc-ipc-client",
  "serial_test",
@@ -3758,10 +3807,10 @@ dependencies = [
  "hostname",
  "insta",
  "libc",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "muxio-tokio-mpsc-adapter",
  "muxio-tokio-rpc-ipc-client",
  "portable-pty",
@@ -3795,7 +3844,7 @@ dependencies = [
  "bitcode",
  "interprocess",
  "libc",
- "muxio-rpc-service",
+ "muxio-rpc-service 0.18.0-alpha",
  "term-wm-config",
  "term-wm-events",
 ]
@@ -3805,10 +3854,10 @@ name = "term-session-server"
 version = "0.10.26-alpha"
 dependencies = [
  "libc",
- "muxio-core",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-core 0.18.0-alpha",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "muxio-tokio-rpc-ipc-server",
  "portable-pty",
  "tempfile",
@@ -3860,9 +3909,9 @@ dependencies = [
  "interprocess",
  "libc",
  "line-ending",
- "muxio-rpc-service",
- "muxio-rpc-service-caller",
- "muxio-rpc-service-endpoint",
+ "muxio-rpc-service 0.18.0-alpha",
+ "muxio-rpc-service-caller 0.18.0-alpha",
+ "muxio-rpc-service-endpoint 0.18.0-alpha",
  "muxio-tokio-mpsc-adapter",
  "muxio-tokio-rpc-ipc-client",
  "oxdock",
