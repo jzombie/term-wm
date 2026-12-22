@@ -576,7 +576,10 @@ impl TerminalComponent {
             let mut pane = self.pane.borrow_mut();
 
             if let Some(handle) = ctx.scroll_handle() {
-                let suppress_scroll = ctx.keyboard_direct();
+                // Alt-screen apps own their scroll region; WM scroll
+                // sync must stay suppressed even when focus (direct
+                // mode) is briefly elsewhere, e.g. palette open.
+                let suppress_scroll = ctx.keyboard_direct() || pane.alternate_screen();
 
                 if suppress_scroll {
                     handle.set_content_size(clipped.width as usize, clipped.height as usize);
@@ -3304,6 +3307,34 @@ mod tests {
         pane.alt_screen = true;
         let mut term = TerminalComponent::from_pane(Box::new(pane));
         let ctx = make_ctx(0, handle).with_direct_mode(true);
+        let area = Rect::new(0, 0, 80, 24);
+        let buffer = Buffer::empty(area);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, area);
+        term.render(
+            &mut backend,
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 24,
+            },
+            &ctx,
+            &mut term_wm_core::hitbox_registry::HitboxRegistry::new(),
+        );
+        assert_eq!(shared.borrow().content_height, 24, "content = viewport");
+        assert_eq!(term.pane_mut().scrollback(), 0, "scrollback cleared");
+        assert!(term.last_mode_suppressed_scroll(), "suppress flag set");
+    }
+
+    #[test]
+    fn render_screen_alt_screen_without_direct_suppresses_scroll() {
+        // Palette open drops direct mode; an alt-screen app must still
+        // not engage WM scroll sync (which would resize its PTY).
+        let (handle, shared) = make_handle();
+        let mut pane = TestPane::new(200);
+        pane.alt_screen = true;
+        let mut term = TerminalComponent::from_pane(Box::new(pane));
+        let ctx = make_ctx(0, handle);
         let area = Rect::new(0, 0, 80, 24);
         let buffer = Buffer::empty(area);
         let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, area);

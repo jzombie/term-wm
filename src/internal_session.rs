@@ -280,12 +280,15 @@ pub fn run_outer_launcher(cli: &Cli, initial_workspace: String) -> io::Result<()
 
         let inner_cmd = build_inner_command(current_exe, &current_workspace, cli, &socket_path);
 
-        match term_session::client::run_session(
+        match term_session::client::run_session_with_margin_mode(
             &socket_path,
             &channel,
             &inner_cmd,
             cli.allow_nested,
             "term-wm",
+            // The inner term-wm reserves the margin itself inside the
+            // PTY, so the PTY stays at physical width (no stacking).
+            term_session::client::SessionMarginMode::ChildReservesMargin,
         ) {
             Ok(Some(target_channel)) => {
                 current_workspace = target_channel;

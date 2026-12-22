@@ -9,12 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossterm::QueueableCommand;
-use crossterm::cursor::{Hide, Show};
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
 use muxio_rpc_service_endpoint::RpcServiceEndpointInterface;
 use muxio_tokio_mpsc_adapter::ChannelCallerExt;
 use muxio_tokio_rpc_ipc_client::{RpcCallPrebuffered, RpcIpcClient, RpcServiceCallerInterface};
@@ -27,10 +21,12 @@ use term_session_muxio_service_definitions::{
 };
 #[cfg(unix)]
 use term_sys_io::redirect_fd_to_tracing;
+use term_wm_crossterm_adapter::{TerminalSession, TerminalSessionOptions};
 use term_wm_events::{Event, KeyKind, KeyModifiers, MouseEventKind};
 use term_wm_pty_engine::Pane;
 use term_wm_pty_engine::input_encoding::{key_to_bytes, mouse_event_to_bytes};
 use term_wm_pty_engine::signal::install_sigint_handler;
+use term_wm_render::{FrameCache, FrameCell, FrameColor, FrameGrid, FrameStyle, WrapPolicy};
 use term_wm_vt100::{MouseProtocolEncoding, MouseProtocolMode, Parser, Screen};
 
 /// Disable Windows console "QuickEdit" mode so mouse clicks select nothing and
@@ -89,14 +85,33 @@ const BACKPRESSURE_SLEEP_MS: u64 = 1;
 /// 6 bytes for `\x1b[200~` + 6 bytes for `\x1b[201~`.
 const BRACKETED_PASTE_OVERHEAD: usize = 12;
 
-/// Rough per-cell ANSI byte multiplier for initial render-buffer capacity.
-const RENDER_BUF_CELL_MULTIPLIER: usize = 3;
-
 /// Minimum terminal grid size: the vt100 parser computes `rows - 1` at
 /// construction, so a 0-size grid would overflow. Headless ptys (e.g. under
 /// `script` with `/dev/null`) can report 0x0; clamp to these.
 const MIN_TERM_COLS: u16 = 2;
 const MIN_TERM_ROWS: u16 = 2;
+
+/// Who reserves the final-column margin inside a session PTY.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionMarginMode {
+    /// Child applies `WrapPolicy` itself (nested term-wm): keep the
+    /// PTY at physical width so inner and outer margins align on the
+    /// same column instead of stacking.
+    ChildReservesMargin,
+    /// Child is unmargined (shell/TUI): size the PTY to the policy's
+    /// usable width so no column the child paints is erased.
+    ClientReservesMargin,
+}
+
+/// PTY column count for a host terminal of `physical_cols` under
+/// `policy` and margin `mode`, clamped to the minimum grid.
+fn pty_cols_for_host(physical_cols: u16, policy: WrapPolicy, mode: SessionMarginMode) -> u16 {
+    let cols = match mode {
+        SessionMarginMode::ChildReservesMargin => physical_cols,
+        SessionMarginMode::ClientReservesMargin => policy.usable_cols(physical_cols),
+    };
+    cols.max(MIN_TERM_COLS)
+}
 
 /// Heuristic seed geometry when the terminal size cannot be queried (headless
 /// CI, redirected/`/dev/null` stdio). Overridden by the real attached geometry
@@ -156,54 +171,35 @@ fn should_block_nesting(
 ///
 /// The writer parameter allows tests to capture the ANSI sequences
 /// without writing to a real terminal.
-pub fn init_terminal<W: Write>(mut writer: W) -> io::Result<TerminalGuard<W>> {
-    if std::io::stdin().is_terminal() {
-        enable_raw_mode()?;
-    }
-    writer.queue(EnterAlternateScreen)?;
-    writer.queue(Hide)?;
-    writer.queue(EnableBracketedPaste)?;
-    writer.queue(crossterm::event::EnableMouseCapture)?;
-    // crossterm's `EnableMouseCapture` on Windows only calls `SetConsoleMode`
-    // (`is_ansi_code_supported()` returns false), so it emits no ANSI. When
-    // this client runs inside a host emulator (term-wm via ConPTY), the host
-    // therefore never sees the mouse-enable request and never routes mouse
-    // events back to the client — the mouse is dead. Write the ANSI sequences
-    // explicitly so the host detects mouse tracking and forwards mouse input
-    // (on Unix crossterm already writes these, so this is Windows-only).
-    #[cfg(windows)]
-    term_wm_crossterm_adapter::set_mouse_capture_with(&mut writer, true)?;
-    writer.flush()?;
-    Ok(TerminalGuard {
-        writer: Some(writer),
-    })
+pub fn init_terminal<W: Write>(writer: W) -> io::Result<TerminalGuard<W>> {
+    // One shared lifecycle (`TerminalSession`) across headed, headless,
+    // and bench entrypoints: raw mode only when stdin is a terminal,
+    // mouse capture and bracketed paste on. Enter queues the canonical
+    // sequence and flushes once; exit flushes before disabling raw mode.
+    let mut session = TerminalSession::new(
+        writer,
+        TerminalSessionOptions {
+            manage_raw_mode: std::io::stdin().is_terminal(),
+            enable_mouse_capture: true,
+            disable_mouse_capture_on_exit: true,
+            enable_bracketed_paste: true,
+        },
+    );
+    session.enter()?;
+    Ok(TerminalGuard { session })
 }
 
 /// Guard that restores the terminal (leave alternate screen, show cursor,
-/// disable bracketed paste) when dropped.  Generic over `W` so tests can
-/// inject a `Vec<u8>` writer and verify the teardown sequences.
+/// disable bracketed paste) when dropped, via the shared
+/// [`TerminalSession`] lifecycle. Generic over `W` so tests can inject a
+/// writer and verify the teardown sequences.
 pub struct TerminalGuard<W: Write = std::io::Stdout> {
-    writer: Option<W>,
+    session: TerminalSession<W>,
 }
 
 impl<W: Write> Drop for TerminalGuard<W> {
     fn drop(&mut self) {
-        if let Some(ref mut writer) = self.writer {
-            let _ = writer.queue(crossterm::event::DisableMouseCapture);
-            // Mirror the init fix (Windows-only): emit the ANSI mouse-disable
-            // so a host emulator stops routing mouse input to the client.
-            #[cfg(windows)]
-            let _ = term_wm_crossterm_adapter::set_mouse_capture_with(writer, false);
-            let _ = writer.queue(DisableBracketedPaste);
-            let _ = writer.queue(Show);
-            let _ = writer.queue(LeaveAlternateScreen);
-            // Restore primary-screen autowrap in case teardown interrupted a frame.
-            let _ = writer.write_all(DECAWM_ON);
-            if std::io::stdin().is_terminal() {
-                let _ = disable_raw_mode();
-            }
-            let _ = writer.flush();
-        }
+        let _ = self.session.exit();
     }
 }
 
@@ -356,6 +352,27 @@ pub fn run_session(
     allow_nested: bool,
     app_name: &str,
 ) -> io::Result<Option<String>> {
+    run_session_with_margin_mode(
+        socket_path,
+        channel,
+        cmd,
+        allow_nested,
+        app_name,
+        SessionMarginMode::ClientReservesMargin,
+    )
+}
+
+/// [`run_session`] with an explicit [`SessionMarginMode`]: nested
+/// term-wm hosts pass `ChildReservesMargin` from `internal_session`;
+/// arbitrary-command callers keep the `ClientReservesMargin` default.
+pub fn run_session_with_margin_mode(
+    socket_path: &str,
+    channel: &str,
+    cmd: &[String],
+    allow_nested: bool,
+    app_name: &str,
+    margin_mode: SessionMarginMode,
+) -> io::Result<Option<String>> {
     // Reject "session inception": a client started inside an already-active
     // term-session environment (detected via the marker the daemon injects into
     // every spawned PTY child). Inception is blocked only when the target socket
@@ -464,6 +481,10 @@ pub fn run_session(
         Ok((c, r)) => (c.max(MIN_TERM_COLS), r.max(MIN_TERM_ROWS)),
         Err(_) => (FALLBACK_TERM_COLS, FALLBACK_TERM_ROWS),
     };
+    // PTY width follows the margin mode: physical for a self-margined
+    // nested term-wm (margins align), usable width for unmargined
+    // shells/TUIs (nothing they paint is erased).
+    let session_cols = pty_cols_for_host(term_cols, WrapPolicy::production(), margin_mode);
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "unknown".to_string());
@@ -506,7 +527,7 @@ pub fn run_session(
             &*client,
             SpawnRequest {
                 cmd,
-                cols: term_cols,
+                cols: session_cols,
                 rows: term_rows,
                 cwd: launch_cwd,
             },
@@ -587,7 +608,7 @@ pub fn run_session(
         1u64,
         Some(client.clone()),
         rt.handle().clone(),
-        term_cols,
+        session_cols,
         term_rows,
         push_rx.clone(),
         input_writer,
@@ -708,12 +729,15 @@ pub fn run_session(
     // returning (or rebinding to another channel) drops it, so the next
     // attach repaints fully.
     let mut render_cache = RenderCache::new();
+    // Physical target width for the serializer; updated on local
+    // resize events.
+    let mut local_cols = term_cols;
     {
         let parser = pane.shared_parser();
         let parser = parser.lock().unwrap_or_else(|e| e.into_inner());
         let screen = parser.screen();
-        let (rows, cols) = screen.size();
-        render_frame(&mut out, screen, rows, cols, false, &mut render_cache)?;
+        let (rows, _screen_cols) = screen.size();
+        render_frame(&mut out, screen, rows, local_cols, false, &mut render_cache)?;
     }
 
     let mut pending_input: Option<Event> = None;
@@ -795,6 +819,11 @@ pub fn run_session(
                     // Periodic wake-up: re-render even when idle, so the
                     // display stays fresh after focus changes.
                     force_render = true;
+                    // One-shot settle repair per the FrameCache contract.
+                    render_cache.prepare_idle_settle(
+                        WrapPolicy::production(),
+                        std::time::Instant::now(),
+                    );
                     None
                 }
             }
@@ -877,9 +906,10 @@ pub fn run_session(
                     }
                 }
                 Event::Resize(w, h) => {
+                    local_cols = w.max(MIN_TERM_COLS);
                     let size = PtySize {
-                        rows: h,
-                        cols: w,
+                        rows: h.max(MIN_TERM_ROWS),
+                        cols: pty_cols_for_host(w, WrapPolicy::production(), margin_mode),
                         pixel_width: 0,
                         pixel_height: 0,
                     };
@@ -910,12 +940,12 @@ pub fn run_session(
             let parser = pane.shared_parser();
             let parser = parser.lock().unwrap_or_else(|e| e.into_inner());
             let screen = parser.screen();
-            let (rows, cols) = screen.size();
+            let (rows, _screen_cols) = screen.size();
             render_frame(
                 &mut out,
                 screen,
                 rows,
-                cols,
+                local_cols,
                 clear_display,
                 &mut render_cache,
             )?;
@@ -928,61 +958,6 @@ pub fn run_session(
     }
 }
 
-#[derive(Default, PartialEq, Clone, Copy, Debug)]
-struct CellStyle {
-    fg: term_wm_vt100::Color,
-    bg: term_wm_vt100::Color,
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    underline: bool,
-    inverse: bool,
-}
-
-impl CellStyle {
-    fn from_cell(cell: &term_wm_vt100::Cell) -> Self {
-        Self {
-            fg: cell.fgcolor(),
-            bg: cell.bgcolor(),
-            bold: cell.bold(),
-            dim: cell.dim(),
-            italic: cell.italic(),
-            underline: cell.underline(),
-            inverse: cell.inverse(),
-        }
-    }
-}
-
-fn apply_sgr(out: &mut dyn Write, style: &CellStyle) -> io::Result<()> {
-    write!(out, "\x1b[0m")?;
-    if style.bold {
-        write!(out, "\x1b[1m")?;
-    }
-    if style.dim {
-        write!(out, "\x1b[2m")?;
-    }
-    if style.italic {
-        write!(out, "\x1b[3m")?;
-    }
-    if style.underline {
-        write!(out, "\x1b[4m")?;
-    }
-    if style.inverse {
-        write!(out, "\x1b[7m")?;
-    }
-    match style.fg {
-        term_wm_vt100::Color::Idx(i) => write!(out, "\x1b[38;5;{}m", i)?,
-        term_wm_vt100::Color::Rgb(r, g, b) => write!(out, "\x1b[38;2;{};{};{}m", r, g, b)?,
-        _ => {}
-    }
-    match style.bg {
-        term_wm_vt100::Color::Idx(i) => write!(out, "\x1b[48;5;{}m", i)?,
-        term_wm_vt100::Color::Rgb(r, g, b) => write!(out, "\x1b[48;2;{};{};{}m", r, g, b)?,
-        _ => {}
-    }
-    Ok(())
-}
-
 // ── Diffed render path (issue #400) ─────────────────────────────────
 // The session client renders over a (possibly slow) SSH link. Re-emitting the
 // full viewport on every PTY chunk saturates the link and blocks input
@@ -990,297 +965,64 @@ fn apply_sgr(out: &mut dyn Write, style: &CellStyle) -> io::Result<()> {
 // the last paint. `RenderCache` is owned by `run_session` (never global); it
 // is dropped on return/rebind, which resets the snapshot.
 
-// Opens every paint: synchronized-output begin, cursor hidden, SGR reset.
-const FRAME_BEGIN: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[0m";
-// Full-screen clear, emitted only when `clear_display` is set (resize).
-const CLEAR_DISPLAY_SEQ: &[u8] = b"\x1b[2J";
-// DECAWM off: row payloads assume DECAWM-off entry (issue #115).
-const DECAWM_OFF: &[u8] = b"\x1b[?7l";
-// DECAWM on, restoring the mode before cursor placement (issue #115).
-const DECAWM_ON: &[u8] = b"\x1b[?7h";
-// SGR reset: every emitted row opens with this; every paint closes with it.
-const SGR_RESET: &[u8] = b"\x1b[0m";
-// Erase to end of line with default background (issue #115 margin rule).
-const ERASE_TO_EOL: &[u8] = b"\x1b[K";
-// Cursor visibility sequences.
-const CURSOR_HIDE_SEQ: &[u8] = b"\x1b[?25l";
-const CURSOR_SHOW_SEQ: &[u8] = b"\x1b[?25h";
-// Closes every paint: global SGR reset, then synchronized-output end. The
-// reset guarantees a partial row can never leak styling onto the terminal.
-const FRAME_END: &[u8] = b"\x1b[0m\x1b[?2026l";
+/// Last-emitted paint snapshot for `render_frame` (issue #400). The
+/// snapshot type itself lives with the shared emitter in
+/// `term-wm-render`; this alias keeps the session-client name.
+pub type RenderCache = FrameCache;
 
-/// Last-emitted paint snapshot for `render_frame` (issue #400).
+/// [`FrameGrid`] adapter over a vt100 [`Screen`]: normalizes cell
+/// symbols, widths, and styles for the shared emitter in
+/// `term-wm-render`, which is the single wire serializer for the
+/// headed, headless, and bench paths alike.
 ///
-/// Owned by `run_session` and threaded through every `render_frame` call;
-/// never global/static, so returning from or rebinding the session drops the
-/// snapshot and the next attach repaints fully.
-pub struct RenderCache {
-    rows: u16,
-    cols: u16,
-    inner_rows: u16,
-    inner_cols: u16,
-    /// `row_hashes[row]` is the FxHash of the last-emitted payload of that
-    /// target row (CUP prefix excluded). Comparison is one integer per row.
-    row_hashes: Vec<u64>,
-    /// Single reusable row-render buffer. The diff loop clears and reuses it
-    /// for every row, so steady-state diffing performs zero allocations (the
-    /// buffer grows once to the widest row).
-    scratch: Vec<u8>,
-    /// Accumulated CUP + row payloads for the current paint. Cleared and
-    /// reused every frame, so frame assembly allocates nothing in steady
-    /// state (capacity grows once to the largest paint).
-    segments: Vec<u8>,
-    /// Final frame bytes (header + segments + trailer). Cleared and reused
-    /// every paint, like `segments`.
-    frame_buf: Vec<u8>,
-    /// Cursor position and visibility at the last paint; part of the diff key
-    /// so cursor-only movement emits a minimal paint.
-    last_cursor: ((u16, u16), bool),
-}
+struct ScreenGrid<'a>(&'a Screen);
 
-impl RenderCache {
-    pub fn new() -> Self {
-        Self {
-            rows: 0,
-            cols: 0,
-            inner_rows: 0,
-            inner_cols: 0,
-            row_hashes: Vec::new(),
-            scratch: Vec::new(),
-            segments: Vec::new(),
-            frame_buf: Vec::new(),
-            last_cursor: ((0, 0), false),
-        }
-    }
-
-    /// Reset the snapshot for a `rows`-tall viewport. Explicitly `clear()`s
-    /// and `resize()`s so geometry growth can never panic on out-of-bounds
-    /// row access; the next paint repaints fully and repopulates the hashes.
-    fn invalidate(&mut self, rows: u16) {
-        self.row_hashes.clear();
-        self.row_hashes.resize(rows as usize, 0);
-        self.scratch.clear();
-        self.last_cursor = ((0, 0), false);
+fn frame_color(color: term_wm_vt100::Color) -> FrameColor {
+    match color {
+        term_wm_vt100::Color::Idx(i) => FrameColor::Indexed(i),
+        term_wm_vt100::Color::Rgb(r, g, b) => FrameColor::Rgb(r, g, b),
+        term_wm_vt100::Color::Default => FrameColor::Default,
     }
 }
 
-impl Default for RenderCache {
-    fn default() -> Self {
-        Self::new()
+impl FrameGrid for ScreenGrid<'_> {
+    fn size(&self) -> (u16, u16) {
+        self.0.size()
     }
-}
 
-/// 64-bit FxHash over row bytes (same rotate-xor-multiply mixing as
-/// `rustc-hash`'s `FxHasher`, dependency-free, stable-only constructs).
-/// Non-cryptographic: it only compares self-rendered row payloads, so a
-/// collision merely delays one row until the next full repaint (resize or
-/// `clear_display`).
-fn row_hash(bytes: &[u8]) -> u64 {
-    const FX_MULT: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-    let mut hash: u64 = 0;
-    let mut i = 0;
-    while i + 8 <= bytes.len() {
-        let word = u64::from_ne_bytes([
-            bytes[i],
-            bytes[i + 1],
-            bytes[i + 2],
-            bytes[i + 3],
-            bytes[i + 4],
-            bytes[i + 5],
-            bytes[i + 6],
-            bytes[i + 7],
-        ]);
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(FX_MULT);
-        i += 8;
-    }
-    if i < bytes.len() {
-        let mut padded = [0u8; 8];
-        let mut j = 0;
-        while i < bytes.len() {
-            padded[j] = bytes[i];
-            i += 1;
-            j += 1;
-        }
-        hash = (hash.rotate_left(5) ^ u64::from_ne_bytes(padded)).wrapping_mul(FX_MULT);
-    }
-    hash
-}
-
-/// Render one target row's payload into `scratch` (no allocation; the caller
-/// clears first). The row is self-contained: it opens with an SGR reset and
-/// tracks style locally, so an isolated partial repaint can never inherit
-/// stale SGR state from another frame. Truncation, margin clearing, wide-char
-/// and DECAWM entry assumptions follow issue #115 as before.
-fn render_row_bytes(
-    screen: &Screen,
-    row: u16,
-    render_cols: u16,
-    cols: u16,
-    scratch: &mut Vec<u8>,
-) -> io::Result<()> {
-    scratch.extend_from_slice(SGR_RESET);
-    let mut active_style = CellStyle::default();
-
-    let mut col: u16 = 0;
-    while col < render_cols {
-        // Compute cell width first to handle wide chars (CJK, emoji) that
-        // span multiple columns. Checking col + width >= render_cols catches
-        // the right-edge case even when a wide char at render_cols-2 jumps
-        // past render_cols-1.
-        let cell_opt = screen.cell(row, col);
-        let contents = cell_opt.map_or("", |c| c.contents());
-        let width = if contents.is_empty() {
+    fn cell(&self, row: u16, col: u16) -> Option<FrameCell<'_>> {
+        let cell = self.0.cell(row, col)?;
+        let symbol = cell.contents();
+        let width = if symbol.is_empty() {
             1
         } else {
-            unicode_width::UnicodeWidthStr::width(contents).max(1) as u16
+            unicode_width::UnicodeWidthStr::width(symbol).max(1) as u16
         };
-
-        // Margin sanitation: clear right margin before writing the cell that
-        // touches or passes the right edge. Placing erase here (while the
-        // cursor is still at col) avoids cursor-inclusive erasure of the cell.
-        if col.saturating_add(width) >= render_cols {
-            scratch.extend_from_slice(SGR_RESET);
-            scratch.extend_from_slice(ERASE_TO_EOL);
-            active_style = CellStyle::default();
-        }
-
-        let style = cell_opt.map(CellStyle::from_cell).unwrap_or_default();
-        if style != active_style {
-            apply_sgr(scratch, &style)?;
-            active_style = style;
-        }
-
-        if contents.is_empty() {
-            scratch.push(b' ');
-        } else {
-            scratch.extend_from_slice(contents.as_bytes());
-        }
-
-        col = col.saturating_add(width);
+        Some(FrameCell {
+            symbol,
+            width,
+            style: FrameStyle {
+                fg: frame_color(cell.fgcolor()),
+                bg: frame_color(cell.bgcolor()),
+                bold: cell.bold(),
+                dim: cell.dim(),
+                italic: cell.italic(),
+                underline: cell.underline(),
+                inverse: cell.inverse(),
+                // term-wm-vt100 does not yet track SGR 9/8.
+                crossed_out: false,
+                hidden: false,
+            },
+        })
     }
 
-    // Trailing margin clear, only when the target viewport extends past the
-    // rendered content. The cursor moves strictly past the last content cell
-    // (1-based column render_cols + 1; EL0 is cursor-inclusive, so clearing
-    // at render_cols would erase the boundary character) and clears with
-    // default background: the margin lies outside the inner application and
-    // must never inherit content colors such as the PowerShell yellow from
-    // issue #115.
-    if render_cols < cols {
-        write!(
-            scratch,
-            "\x1b[{};{}H",
-            row.saturating_add(1),
-            render_cols.saturating_add(1)
-        )?;
-        scratch.extend_from_slice(SGR_RESET);
-        scratch.extend_from_slice(ERASE_TO_EOL);
-        active_style = CellStyle::default();
+    fn cursor_position(&self) -> (u16, u16) {
+        self.0.cursor_position()
     }
 
-    // The tracker is function-local; restore it to the wire state (default
-    // attributes are active after the unconditional opening reset and any
-    // resets above) so the final assert documents the invariant.
-    if active_style != CellStyle::default() {
-        scratch.extend_from_slice(SGR_RESET);
-        active_style = CellStyle::default();
+    fn hide_cursor(&self) -> bool {
+        self.0.hide_cursor()
     }
-    debug_assert_eq!(active_style, CellStyle::default());
-    Ok(())
-}
-
-/// Append cursor restoration with DECAWM pending-wrap reconstruction
-/// (issue #115). `cursor_position()` is 0-based while CUP is 1-based. The
-/// inner parser latches pending-wrap only when the cursor reaches the inner
-/// width (with DECAWM off the cursor clamps to the margin instead), so
-/// reconstruction requires a genuine inner latch (cur_col >= inner_cols) at
-/// full width (render_cols == inner_cols): a cursor parked inside a
-/// truncated-away region is an ordinary position, not a latch. Every CUP
-/// clears the latch in the receiver, so the latch is rebuilt by printing
-/// into the final column with DECAWM on. SGR resets are non-motion sequences
-/// and preserve the latch. DECAWM mode itself persists across CUP, so the
-/// single ?7h below covers the reconstruction too.
-fn append_cursor_trailer(
-    buf: &mut Vec<u8>,
-    screen: &Screen,
-    inner_cols: u16,
-    render_rows: u16,
-    render_cols: u16,
-    rows: u16,
-    cols: u16,
-) -> io::Result<()> {
-    buf.extend_from_slice(DECAWM_ON);
-    buf.extend_from_slice(SGR_RESET);
-    let (cur_row, cur_col) = screen.cursor_position();
-    if cur_col >= inner_cols
-        && render_cols == inner_cols
-        && render_cols > 0
-        && cur_row < render_rows
-    {
-        // Pending wrap: address the final column (1-based column == width),
-        // then re-emit the boundary cell so the outer parser latches
-        // pending-wrap exactly like the inner one. When a double-width
-        // character touches the margin, the glyph lives in the preceding
-        // cell while the boundary cell is an empty continuation: re-emit
-        // from the glyph cell, since printing a space over the continuation
-        // would destroy the character. A genuinely blank boundary still
-        // needs a printable byte to advance the state machine, so only then
-        // fall back to a space.
-        let boundary_col = render_cols.saturating_sub(1);
-        let boundary = screen.cell(cur_row, boundary_col);
-        let wide_start = if boundary_col > 0 {
-            screen.cell(cur_row, boundary_col.saturating_sub(1))
-        } else {
-            None
-        };
-        let reemit_wide = matches!(
-            (boundary.map(|cell| cell.contents()), wide_start),
-            (Some(contents), Some(prev))
-                if contents.is_empty()
-                    && unicode_width::UnicodeWidthStr::width(prev.contents()) == 2
-        );
-        // emit_col is the 0-based column to position at; the CUP below
-        // adds one for 1-based ANSI addressing, so the normal case lands
-        // on 1-based render_cols (the final column) and the wide case on
-        // 1-based render_cols - 1 (the glyph start cell).
-        let (emit_col, emit_cell) = if reemit_wide {
-            (boundary_col.saturating_sub(1), wide_start)
-        } else {
-            (boundary_col, boundary)
-        };
-        write!(
-            buf,
-            "\x1b[{};{}H",
-            cur_row.saturating_add(1),
-            emit_col.saturating_add(1)
-        )?;
-        let style = emit_cell.map(CellStyle::from_cell).unwrap_or_default();
-        if style != CellStyle::default() {
-            apply_sgr(buf, &style)?;
-        }
-        match emit_cell.map(|cell| cell.contents()) {
-            Some(contents) if !contents.is_empty() => {
-                buf.extend_from_slice(contents.as_bytes());
-            }
-            _ => {
-                buf.push(b' ');
-            }
-        }
-        // Terminate the re-emitted rendition: without this reset the
-        // boundary cell attributes leak into all subsequent output, which is
-        // the full-window color bleed from issue #115.
-        buf.extend_from_slice(SGR_RESET);
-    } else {
-        let cup_row = cur_row.min(rows.saturating_sub(1));
-        let cup_col = cur_col.min(cols.saturating_sub(1));
-        write!(
-            buf,
-            "\x1b[{};{}H",
-            cup_row.saturating_add(1),
-            cup_col.saturating_add(1)
-        )?;
-    }
-    Ok(())
 }
 
 /// Render one frame of the inner screen to the attached terminal.
@@ -1292,8 +1034,11 @@ fn append_cursor_trailer(
 /// screen was unchanged and nothing was emitted (idle ticks cost zero wire
 /// bytes). Geometry changes and `clear_display` repaint fully through the
 /// same unified path. Every paint closes with a global SGR reset so no row
-/// can leak styling onto the terminal (issue #400); margin, pending-wrap,
-/// wide-char and truncation rules follow issue #115 as before.
+/// can leak styling onto the terminal (issue #400); margin, wide-char
+/// and truncation rules follow issue #115 as before (pending-wrap is
+/// owned by the receiving parser, not reconstructed here). Emission goes
+/// through the shared serializer in `term-wm-render`, so the wrap policy
+/// behaves identically on the headed and headless paths.
 pub fn render_frame(
     out: &mut dyn Write,
     screen: &Screen,
@@ -1302,96 +1047,37 @@ pub fn render_frame(
     clear_display: bool,
     cache: &mut RenderCache,
 ) -> io::Result<bool> {
-    // Truncate the inner grid to the target viewport (issue #115): when a
-    // nested session is wider than the outer window, emitting past the outer
-    // width would clamp excess cells into the margin column of the receiving
-    // parser and duplicate the boundary color there.
-    let (inner_rows, inner_cols) = screen.size();
-    let render_rows = inner_rows.min(rows);
-    let render_cols = inner_cols.min(cols);
-
-    // A geometry change (target or inner) or an explicit clear invalidates the
-    // snapshot: repaint everything through the same unified path below. An
-    // empty cache (fresh `RenderCache::new()`) takes this path too, so the
-    // first paint populates all hashes.
-    let full = clear_display
-        || cache.rows != rows
-        || cache.cols != cols
-        || cache.inner_rows != inner_rows
-        || cache.inner_cols != inner_cols
-        || cache.row_hashes.len() != rows as usize;
-    if full {
-        cache.invalidate(rows);
-        cache.rows = rows;
-        cache.cols = cols;
-        cache.inner_rows = inner_rows;
-        cache.inner_cols = inner_cols;
-        // Reserve once per geometry: steady-state paints reuse the capacity.
-        let frame_cap = (rows as usize)
-            .saturating_mul(cols as usize)
-            .saturating_mul(RENDER_BUF_CELL_MULTIPLIER);
-        cache.segments.reserve(frame_cap);
-        cache.frame_buf.reserve(frame_cap.saturating_add(128));
-    }
-
-    // Diff and accumulate in one pass over the reused scratch buffer into the
-    // reused segments buffer: no per-row allocations and no retained
-    // full-frame copy. `full` forces every row through (never compare against
-    // the zeroed hashes, which a real payload could theoretically match).
-    cache.segments.clear();
-    for row in 0..rows {
-        cache.scratch.clear();
-        if row < render_rows {
-            render_row_bytes(screen, row, render_cols, cols, &mut cache.scratch)?;
-        } else {
-            // Target rows with no inner content stay blank under default
-            // attributes.
-            cache.scratch.extend_from_slice(SGR_RESET);
-            cache.scratch.extend_from_slice(ERASE_TO_EOL);
-        }
-        let hash = row_hash(&cache.scratch);
-        if full || cache.row_hashes[row as usize] != hash {
-            write!(cache.segments, "\x1b[{};1H", row.saturating_add(1))?;
-            cache.segments.extend_from_slice(&cache.scratch);
-            cache.row_hashes[row as usize] = hash;
-        }
-    }
-
-    let cursor = (screen.cursor_position(), screen.hide_cursor());
-    if cache.segments.is_empty() && cursor == cache.last_cursor {
-        // Nothing changed: emit zero bytes so the 100 ms idle timer costs no
-        // wire traffic and no allocation churn. `out` is untouched and no
-        // flush occurs.
-        return Ok(false);
-    }
-
-    cache.frame_buf.clear();
-    cache.frame_buf.extend_from_slice(FRAME_BEGIN);
-    if clear_display {
-        cache.frame_buf.extend_from_slice(CLEAR_DISPLAY_SEQ);
-    }
-    cache.frame_buf.extend_from_slice(DECAWM_OFF);
-    cache.frame_buf.extend_from_slice(&cache.segments);
-    append_cursor_trailer(
-        &mut cache.frame_buf,
+    render_frame_with_options(
+        out,
         screen,
-        inner_cols,
-        render_rows,
-        render_cols,
         rows,
         cols,
-    )?;
-    if screen.hide_cursor() {
-        cache.frame_buf.extend_from_slice(CURSOR_HIDE_SEQ);
-    } else {
-        cache.frame_buf.extend_from_slice(CURSOR_SHOW_SEQ);
-    }
-    cache.frame_buf.extend_from_slice(FRAME_END);
+        clear_display,
+        cache,
+        WrapPolicy::production(),
+    )
+}
 
-    cache.last_cursor = cursor;
-    out.write_all(&cache.frame_buf)?;
-    out.flush()?;
-    Ok(true)
+/// [`render_frame`] with an explicit [`WrapPolicy`] host wrap policy,
+/// so both lazy-wrap and eager-wrap policies are testable on any OS.
+pub(crate) fn render_frame_with_options(
+    out: &mut dyn Write,
+    screen: &Screen,
+    rows: u16,
+    cols: u16,
+    clear_display: bool,
+    cache: &mut RenderCache,
+    options: WrapPolicy,
+) -> io::Result<bool> {
+    term_wm_render::render_frame(
+        out,
+        &ScreenGrid(screen),
+        rows,
+        cols,
+        clear_display,
+        cache,
+        options,
+    )
 }
 
 #[allow(clippy::unwrap_used)]
@@ -1537,6 +1223,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn init_terminal_writes_decawm_off() {
+        let (writer, buf) = TestWriter::new();
+        let _guard = init_terminal(writer).expect("init_terminal");
+        let bytes = buf.lock().unwrap();
+        let enter_pos = bytes
+            .windows(b"\x1b[?1049h".len())
+            .position(|w| w == b"\x1b[?1049h")
+            .expect("init_terminal must enter the alternate screen");
+        let decawm_pos = bytes
+            .windows(b"\x1b[?7l".len())
+            .position(|w| w == b"\x1b[?7l")
+            .expect("init_terminal must emit DECAWM off");
+        assert!(
+            decawm_pos > enter_pos,
+            "DECAWM off must follow EnterAlternateScreen"
+        );
+    }
+
     /// crossterm's Windows `EnableMouseCapture` writes no ANSI (it only calls
     /// `SetConsoleMode`), so `init_terminal` must emit the mouse-enable
     /// sequences itself — otherwise a host emulator (term-wm via ConPTY) never
@@ -1652,15 +1357,38 @@ mod tests {
         );
     }
 
+    /// Entered guard over a test writer: real canonical enter/exit
+    /// sequences against `TestWriter`, with raw-mode hooks stubbed out
+    /// so the test process console is never touched.
+    fn test_guard(writer: TestWriter) -> TerminalGuard<TestWriter> {
+        let mut session = TerminalSession::new(
+            writer,
+            TerminalSessionOptions {
+                manage_raw_mode: true,
+                enable_mouse_capture: true,
+                disable_mouse_capture_on_exit: true,
+                enable_bracketed_paste: true,
+            },
+        );
+        session.enable_raw_mode = || Ok(());
+        session.disable_raw_mode = || Ok(());
+        // Writer-only ANSI stubs: the defaults would invoke Win32
+        // console APIs on Windows (and sleep 8ms on teardown).
+        session.enable_mouse_capture =
+            |w| term_wm_crossterm_adapter::set_mouse_capture_with(w, true);
+        session.disable_mouse_capture =
+            |w| term_wm_crossterm_adapter::set_mouse_capture_with(w, false);
+        session.enter().expect("test guard enter");
+        TerminalGuard { session }
+    }
+
     /// Constructs a TerminalGuard with a test writer and verifies that
     /// dropping it writes the bracketed paste disable sequence `\x1b[?2004l`.
     #[test]
     fn terminal_guard_teardown_writes_bracketed_paste_disable() {
         let (writer, buf) = TestWriter::new();
         {
-            let _guard = TerminalGuard {
-                writer: Some(writer),
-            };
+            let _guard = test_guard(writer);
         }
         let bytes = buf.lock().unwrap();
         assert!(
@@ -1676,9 +1404,7 @@ mod tests {
     fn terminal_guard_teardown_writes_mouse_disable_ansi() {
         let (writer, buf) = TestWriter::new();
         {
-            let _guard = TerminalGuard {
-                writer: Some(writer),
-            };
+            let _guard = test_guard(writer);
         }
         let bytes = buf.lock().unwrap();
         assert!(
@@ -1693,9 +1419,7 @@ mod tests {
     fn terminal_guard_teardown_writes_decawm_on() {
         let (writer, buf) = TestWriter::new();
         {
-            let _guard = TerminalGuard {
-                writer: Some(writer),
-            };
+            let _guard = test_guard(writer);
         }
         let bytes = buf.lock().unwrap();
         let leave_pos = bytes
@@ -1792,8 +1516,9 @@ mod tests {
 
     // ── issue #115 round-trip tests ─────────────────────────────────────
     // A rendered frame re-fed into a fresh outer parser must reproduce the
-    // inner grid: colors stay cell-local, the pending-wrap latch survives,
-    // and narrower targets truncate instead of clamping into the margin.
+    // inner grid: colors stay cell-local, the cursor clamps to the final
+    // column (no pending-wrap latch reconstruction), and narrower targets
+    // truncate instead of clamping into the margin.
 
     /// Feed an inner screen through `render_frame` into a fresh outer parser.
     fn round_trip(
@@ -1807,18 +1532,42 @@ mod tests {
         inner.process(inner_bytes);
         let mut frame: Vec<u8> = Vec::new();
         let mut cache = RenderCache::new();
-        render_frame(
+        render_frame_with_options(
             &mut frame,
             inner.screen(),
             target_rows,
             target_cols,
             false,
             &mut cache,
+            WrapPolicy::Lazy,
         )
         .expect("render frame");
         let mut outer = term_wm_vt100::Parser::new(target_rows, target_cols, 0);
         outer.process(&frame);
         outer
+    }
+
+    /// Regression guard for the `ScreenGrid` attribute mapping: every
+    /// attribute `term-wm-vt100` tracks must reach `FrameStyle`. If a
+    /// future refactor of the adapter (or a vt100 upgrade) drops one,
+    /// this fails instead of silently changing session rendering.
+    #[test]
+    fn screen_grid_maps_tracked_attributes() {
+        let mut inner = term_wm_vt100::Parser::new(1, 5, 0);
+        inner.process(
+            b"\x1b[1mB\x1b[0m\x1b[2mD\x1b[0m\x1b[3mI\x1b[0m\x1b[4mU\x1b[0m\x1b[7mV\x1b[0m",
+        );
+        let grid = ScreenGrid(inner.screen());
+        let bold = grid.cell(0, 0).expect("bold cell");
+        assert!(bold.style.bold, "SGR 1 must map to bold");
+        let dim = grid.cell(0, 1).expect("dim cell");
+        assert!(dim.style.dim, "SGR 2 must map to dim");
+        let italic = grid.cell(0, 2).expect("italic cell");
+        assert!(italic.style.italic, "SGR 3 must map to italic");
+        let underline = grid.cell(0, 3).expect("underline cell");
+        assert!(underline.style.underline, "SGR 4 must map to underline");
+        let inverse = grid.cell(0, 4).expect("inverse cell");
+        assert!(inverse.style.inverse, "SGR 7 must map to inverse");
     }
 
     #[test]
@@ -1848,22 +1597,230 @@ mod tests {
     }
 
     #[test]
-    fn render_frame_round_trip_reconstructs_pending_wrap() {
+    fn render_frame_round_trip_clamps_cursor_to_final_column() {
         // Filling the row leaves the inner cursor pending at col == cols.
+        // The serializer does not reconstruct that latch (vt100 owns it):
+        // the outer cursor clamps to the final column via CUP.
         let mut inner = term_wm_vt100::Parser::new(1, 4, 0);
         inner.process(b"ABCD");
         assert_eq!(inner.screen().cursor_position(), (0, 4));
         let mut frame: Vec<u8> = Vec::new();
         let mut cache = RenderCache::new();
-        render_frame(&mut frame, inner.screen(), 1, 4, false, &mut cache).expect("render");
+        render_frame_with_options(
+            &mut frame,
+            inner.screen(),
+            1,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::Lazy,
+        )
+        .expect("render");
         let mut outer = term_wm_vt100::Parser::new(1, 4, 0);
         outer.process(&frame);
         assert_eq!(
             outer.screen().cursor_position(),
-            (0, 4),
-            "outer parser must latch pending-wrap like the inner one",
+            (0, 3),
+            "outer cursor must clamp to the final column, not latch pending wrap",
         );
         assert_eq!(outer.screen().contents(), "ABCD");
+        assert!(
+            frame.contains(&b'D'),
+            "final column glyph must print at full width: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        assert!(
+            !frame.windows(b"\x1b[?7".len()).any(|w| w == b"\x1b[?7"),
+            "serializer must not toggle DECAWM: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+    }
+
+    #[test]
+    fn pty_cols_for_host_maps_both_margin_modes() {
+        // Lazy hosts never subtract, in either mode.
+        assert_eq!(
+            pty_cols_for_host(80, WrapPolicy::Lazy, SessionMarginMode::ChildReservesMargin),
+            80
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                80,
+                WrapPolicy::Lazy,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            80
+        );
+        // Child-reserved (nested term-wm): physical width, margins align.
+        assert_eq!(
+            pty_cols_for_host(
+                80,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ChildReservesMargin
+            ),
+            80
+        );
+        // Client-reserved (raw shell/TUI): usable width, clamped to the
+        // minimum grid at degenerate sizes.
+        assert_eq!(
+            pty_cols_for_host(
+                80,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            79
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                2,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            2
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                1,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ClientReservesMargin
+            ),
+            2
+        );
+        assert_eq!(
+            pty_cols_for_host(
+                1,
+                WrapPolicy::EagerMargin,
+                SessionMarginMode::ChildReservesMargin
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn render_frame_eager_margin_clamps_cursor_without_reprint() {
+        // Eager-margin policy: the final column glyph never prints (the
+        // final column is erased in place), and the cursor clamps to
+        // the last painted column via CUP instead of latching pending
+        // wrap, re-printing the boundary cell, or parking in the erased
+        // final column.
+        let mut inner = term_wm_vt100::Parser::new(1, 4, 0);
+        inner.process(b"ABCD");
+        assert_eq!(inner.screen().cursor_position(), (0, 4));
+        let mut frame: Vec<u8> = Vec::new();
+        let mut cache = RenderCache::new();
+        render_frame_with_options(
+            &mut frame,
+            inner.screen(),
+            1,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::EagerMargin,
+        )
+        .expect("render");
+        assert!(
+            !frame.contains(&b'D'),
+            "final column glyph must never print: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        assert!(
+            !frame.windows(b"\x1b[D".len()).any(|w| w == b"\x1b[D"),
+            "no backward clearing step may appear: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        assert!(
+            frame.windows(b"\x1b[1;3H".len()).any(|w| w == b"\x1b[1;3H"),
+            "trailer must clamp the cursor to the last painted column (1;3) via CUP: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        let mut outer = term_wm_vt100::Parser::new(1, 4, 0);
+        outer.process(&frame);
+        assert_eq!(outer.screen().cell(0, 0).expect("cell").contents(), "A");
+        assert_eq!(outer.screen().cell(0, 1).expect("cell").contents(), "B");
+        assert_eq!(outer.screen().cell(0, 2).expect("cell").contents(), "C");
+        assert_eq!(
+            outer.screen().cell(0, 3).expect("cell").contents(),
+            "",
+            "final column must stay blank under the eager margin"
+        );
+        assert_eq!(
+            outer.screen().cursor_position(),
+            (0, 2),
+            "cursor must clamp to the last painted column without latching pending wrap",
+        );
+    }
+
+    #[test]
+    fn render_frame_eager_margin_leaves_final_column_blank() {
+        // Eager-margin policy on a 2x4 grid: neither row prints into
+        // the final column, so neither row enters pending wrap and no
+        // next-row first glyph can be displaced to the last column.
+        // Segments emit bottom-to-top (row 1 before row 0).
+        let mut inner = term_wm_vt100::Parser::new(2, 4, 0);
+        inner.process(b"\x1b[41mABCD\r\nEFGH\x1b[0m");
+        let mut frame: Vec<u8> = Vec::new();
+        let mut cache = RenderCache::new();
+        render_frame_with_options(
+            &mut frame,
+            inner.screen(),
+            2,
+            4,
+            false,
+            &mut cache,
+            WrapPolicy::EagerMargin,
+        )
+        .expect("render");
+        // The red background splits each row payload with SGR sequences,
+        // so glyphs are verified by round trip below; here the final
+        // column glyph D must be absent entirely (no sequence uses D).
+        assert!(
+            !frame.contains(&b'D'),
+            "row 0 final column glyph must never print: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        assert!(
+            !frame.windows(b"\x1b[D".len()).any(|w| w == b"\x1b[D") && !frame.contains(&b'\r'),
+            "no wrap-clearing bytes may appear: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        let row2_cup = frame
+            .windows(b"\x1b[2;1H".len())
+            .position(|w| w == b"\x1b[2;1H")
+            .expect("row 1 CUP");
+        let row1_cup = frame
+            .windows(b"\x1b[1;1H".len())
+            .position(|w| w == b"\x1b[1;1H")
+            .expect("row 0 CUP");
+        let e_pos = frame.windows(1).position(|w| w == b"E").expect("E glyph");
+        let g_pos = frame.windows(1).position(|w| w == b"G").expect("G glyph");
+        assert!(
+            row2_cup < e_pos && e_pos < g_pos && g_pos < row1_cup,
+            "eager-margin segments must emit bottom-to-top: {:?}",
+            String::from_utf8_lossy(&frame)
+        );
+        let mut outer = term_wm_vt100::Parser::new(2, 4, 0);
+        outer.process(&frame);
+        assert_eq!(outer.screen().cell(0, 0).expect("cell").contents(), "A");
+        assert_eq!(outer.screen().cell(0, 1).expect("cell").contents(), "B");
+        assert_eq!(outer.screen().cell(0, 2).expect("cell").contents(), "C");
+        assert_eq!(
+            outer.screen().cell(0, 3).expect("cell").contents(),
+            "",
+            "row 0 final column must stay blank"
+        );
+        assert_eq!(outer.screen().cell(1, 0).expect("cell").contents(), "E");
+        assert_eq!(outer.screen().cell(1, 1).expect("cell").contents(), "F");
+        assert_eq!(outer.screen().cell(1, 2).expect("cell").contents(), "G");
+        assert_eq!(
+            outer.screen().cell(1, 3).expect("cell").contents(),
+            "",
+            "row 1 final column must stay blank"
+        );
+        assert_eq!(
+            outer.screen().cursor_position(),
+            (1, 2),
+            "cursor must clamp to the last painted column without a re-print"
+        );
     }
 
     #[test]
@@ -1947,8 +1904,16 @@ mod tests {
         cache: &mut RenderCache,
     ) -> (bool, Vec<u8>) {
         let mut out = Vec::new();
-        let painted =
-            render_frame(&mut out, screen, rows, cols, clear_display, cache).expect("render frame");
+        let painted = render_frame_with_options(
+            &mut out,
+            screen,
+            rows,
+            cols,
+            clear_display,
+            cache,
+            WrapPolicy::Lazy,
+        )
+        .expect("render frame");
         (painted, out)
     }
 
@@ -2102,11 +2067,6 @@ mod tests {
         // Geometry growth must not panic and must repaint fully.
         let (painted_grown, _) = render_with(inner.screen(), 4, 8, false, &mut cache);
         assert!(painted_grown, "geometry change must repaint");
-        assert_eq!(
-            cache.row_hashes.len(),
-            4,
-            "invalidate must resize hashes to the new geometry"
-        );
     }
 
     #[test]
@@ -2146,21 +2106,6 @@ mod tests {
         outer.process(b"Hello");
         outer.process(&out);
         assert_eq!(outer.screen().cursor_position(), (2, 4));
-    }
-
-    #[test]
-    fn render_cache_invalidate_resizes_for_growth() {
-        let mut cache = RenderCache::new();
-        cache.invalidate(2);
-        assert_eq!(cache.row_hashes.len(), 2);
-        cache.invalidate(6);
-        assert_eq!(
-            cache.row_hashes.len(),
-            6,
-            "growth must resize without panicking"
-        );
-        cache.invalidate(1);
-        assert_eq!(cache.row_hashes.len(), 1);
     }
 
     // ── is_coalescable_mouse tests ────────────────────────────────────────
@@ -2457,10 +2402,19 @@ mod snapshot_tests {
         let screen = parser.screen();
         let (rows, cols) = screen.size();
         let mut out = Vec::new();
-        // Fresh cache per capture: each snapshot is a full paint through the
-        // same unified path production uses on first attach.
+        // Fresh cache per capture with the lazy policy forced so snapshot
+        // bytes stay platform-independent.
         let mut cache = RenderCache::new();
-        render_frame(&mut out, screen, rows, cols, clear_display, &mut cache).unwrap();
+        render_frame_with_options(
+            &mut out,
+            screen,
+            rows,
+            cols,
+            clear_display,
+            &mut cache,
+            WrapPolicy::Lazy,
+        )
+        .unwrap();
         out
     }
 

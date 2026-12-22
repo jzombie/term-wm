@@ -940,6 +940,10 @@ where
                 }
                 update_selection_snapshot(app);
 
+                // Idle settle repair: one-shot full repaint once output
+                // has gone quiet (see RenderTarget::settle_idle).
+                output.settle_idle()?;
+
                 // ── FramePacer arm ────────────────────────────────────
                 //
                 // Each call to notify_pending / try_expire / time_until_
@@ -1002,12 +1006,24 @@ where
                     }
                 }
             }
+            // Fold the settle quiet deadline into the poll wake-up so
+            // the loop wakes when the window expires (zero overhead
+            // when no repair is armed).
+            let wake_in = match (
+                frame_pacer.time_until_deadline(Instant::now()),
+                output.time_until_settle(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             flush_state_changes(
                 app,
                 driver,
                 ControlFlow::Continue,
                 did_render && !did_panic,
-                frame_pacer.time_until_deadline(Instant::now()),
+                wake_in,
             )
         };
 

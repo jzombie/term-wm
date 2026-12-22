@@ -59,6 +59,7 @@ fn main() -> std::io::Result<()> {
     let mut scroll =
         term_wm::ScrollViewComponent::new(term_wm::TerminalComponent::from_pane(Box::new(pty)));
     scroll.set_keyboard_mode(term_wm::ScrollKeyMode::PaginationOnly);
+    scroll.set_reserve_scrollbar_space(false);
 
     let key = app.open_window(AppRootComponent::Custom(MyWindow { terminal: scroll }));
     app.wm().set_window_tracker(key, tracker);
