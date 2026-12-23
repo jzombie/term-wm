@@ -940,10 +940,6 @@ where
                 }
                 update_selection_snapshot(app);
 
-                // Idle settle repair: one-shot full repaint once output
-                // has gone quiet (see RenderTarget::settle_idle).
-                output.settle_idle()?;
-
                 // ── FramePacer arm ────────────────────────────────────
                 //
                 // Each call to notify_pending / try_expire / time_until_
@@ -1004,6 +1000,18 @@ where
                     if did_panic {
                         output.repair()?;
                     }
+                }
+
+                // Idle settle repair: one-shot full repaint once output
+                // has gone quiet (see RenderTarget::settle_idle). Runs
+                // after the FramePacer draw and only when this iteration
+                // did not just paint a fresh frame: settling ahead of a
+                // same-iteration pacer draw would flush a full repaint
+                // of the stale buffer only to overwrite it immediately
+                // with the fresh frame. When a draw just happened, the
+                // quiet window re-arms from that paint instead.
+                if !did_render {
+                    output.settle_idle()?;
                 }
             }
             // Fold the settle quiet deadline into the poll wake-up so
