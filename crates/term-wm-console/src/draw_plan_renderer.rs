@@ -769,7 +769,12 @@ pub fn render_panels<C: Component<TermWmAction>, L: WmComponent, O: Overlay<Term
     }
     let top_area = wm.top_claimed_area();
     let top_ctx = wm.component_context(false);
-    {
+    // In cramped monocle the top panel claims no layout rows and is drawn
+    // active as an overlay by render_overlays later in this frame. Skip the
+    // inactive stub render here so the panel is not rendered twice in one
+    // frame (#389). The claimed height is zero in this mode, so the stub
+    // would only draw the top-right indicator into an empty rect.
+    if !wm.renders_top_panel_as_overlay() {
         let mut local_hb = HitboxRegistry::new();
         if let Some(p) = wm.get_semantic_component_mut(ComponentTag::TopPanel) {
             p.render(backend, top_area, &top_ctx, &mut local_hb);
@@ -822,7 +827,7 @@ pub fn render_overlays<C: Component<TermWmAction>, L: WmComponent, O: Overlay<Te
     // only the bottom hints remain gated on the command palette. The active
     // flag is intentionally left set: the next frame's layout pass resets it
     // to false before consume_area so no layout row is claimed.
-    if wm.is_monocle_cramped() && !wm.is_tab_outline_active() {
+    if wm.renders_top_panel_as_overlay() {
         let display = wm.build_display_order();
         let titles_map: std::collections::BTreeMap<WindowKey, String> =
             wm.window_titles().into_iter().collect();

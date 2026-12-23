@@ -271,7 +271,11 @@ impl Component<TermWmAction> for WmTopPanelComponent {
         let theme = ctx.config().theme;
         if !self.active {
             // Still render the top-right indicator even when inactive so the
-            // label is visible and its rect is populated for clicks.
+            // label is visible and its rect is populated for clicks. Clearing
+            // the drag here cancels any tab drag armed before the panel went
+            // genuinely inactive. Cramped monocle overlay frames never reach
+            // this branch, because the renderer skips this stub pass whenever
+            // the panel will draw as an overlay instead (#389).
             self.bar.clear_drag_state();
             self.tiling.render(backend, area, &theme);
             return;
@@ -1085,6 +1089,205 @@ mod tests {
             matches!(res, EventResult::Action(TermWmAction::ReorderWindow { key, index }) if key == keys[2] && index == 0),
             "drag+release must map to ReorderWindow"
         );
+    }
+
+    #[test]
+    fn inactive_render_cancels_tab_drag() {
+        // Companion invariant for #389: the fix lives in the renderer, which
+        // skips the inactive stub pass on cramped monocle overlay frames. A
+        // genuine inactive render (no overlay pass follows) must still cancel
+        // a drag armed by an earlier press, so a later release cannot emit a
+        // stray reorder from stale drag state.
+        let keys = make_keys(3);
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 1,
+        };
+        let mut p = WmTopPanelComponent::new("test-app");
+        push_windows(&mut p, &keys, area);
+        render_panel(&mut p);
+
+        let bar_start = (menu_icon("test-app").chars().count() as u16) + MENU_GAP_LABELED;
+        let tab2 = bar_start + 20;
+        let res = p.handle_events(
+            &mouse(MouseEventKind::Press(MouseButton::Left), tab2 + 1, 0),
+            &ctx(),
+        );
+        assert!(matches!(res, EventResult::Action(TermWmAction::FocusWindow(k)) if k == keys[2]));
+
+        // Genuine inactive render with no overlay pass after it.
+        p.process_action(&ComponentAction::SetPanelActive(false));
+        let mut backend = make_backend(80, 1);
+        let mut reg = term_wm_core::hitbox_registry::HitboxRegistry::new();
+        p.render(&mut backend, area, &ctx(), &mut reg);
+        p.begin_frame();
+        p.process_action(&ComponentAction::SetPanelActive(true));
+        render_panel(&mut p);
+
+        p.handle_events(
+            &mouse(MouseEventKind::Drag(MouseButton::Left), bar_start, 0),
+            &ctx(),
+        );
+        let res = p.handle_events(
+            &mouse(MouseEventKind::Release(MouseButton::Left), bar_start, 0),
+            &ctx(),
+        );
+        assert!(
+            matches!(res, EventResult::Consumed),
+            "release after a genuine inactive render must not reorder, got {res:?}"
+        );
+    }
+
+    type NoopTopPanelWm = term_wm_core::window::WindowManager<
+        term_wm_core::components::NoopComponent,
+        WmTopPanelComponent,
+        term_wm_core::components::NoopOverlay,
+    >;
+
+    fn make_drag_wm(manual_monocle_on: bool, width: u16) -> (NoopTopPanelWm, Vec<WindowKey>) {
+        use std::sync::Arc;
+
+        use term_wm_core::app_context::AppContext;
+        use term_wm_core::components::NoopComponent;
+        use term_wm_core::config::AppBuilder;
+
+        let mut wm = AppBuilder::<WmTopPanelComponent>::new()
+            .app_ctx(Arc::new(AppContext::new("test", "0.1.0")))
+            .top_panel(WmTopPanelComponent::new("test-app"))
+            .build::<NoopComponent, term_wm_core::components::NoopOverlay>()
+            .expect("test build");
+        let keys: Vec<WindowKey> = (0..3).map(|_| wm.open_window(NoopComponent)).collect();
+        for (i, key) in keys.iter().enumerate() {
+            wm.set_window_title(*key, format!("Window {i}"));
+        }
+        wm.focus_app_window(keys[0]);
+        if manual_monocle_on {
+            wm.toggle_monocle();
+        }
+        wm.update_monocle_mode(width);
+        (wm, keys)
+    }
+
+    fn render_drag_frame(wm: &mut NoopTopPanelWm, width: u16) {
+        use term_wm_console::draw_plan_renderer::{render_overlays, render_panels};
+        use term_wm_core::hitbox_registry::ComponentOwner;
+        use term_wm_core::window::ComponentTag;
+
+        let area = term_wm_core::Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: 24,
+        };
+        // Mirror the render_app frame steps that dispatch depends on:
+        // clear draw state, begin the frame, lay out, then register the
+        // panel hitboxes before rendering (cramped monocle registers its
+        // overlay hitbox inside render_overlays instead).
+        wm.prepare_draw();
+        wm.begin_frame();
+        wm.update_monocle_mode(width);
+        wm.register_managed_layout(area);
+        let top_owner = wm
+            .semantic_registry
+            .get(&ComponentTag::TopPanel)
+            .map(|&id| ComponentOwner::Layer(id))
+            .unwrap_or(ComponentOwner::Test);
+        let bottom_owner = wm
+            .semantic_registry
+            .get(&ComponentTag::BottomPanel)
+            .map(|&id| ComponentOwner::Layer(id))
+            .unwrap_or(ComponentOwner::Test);
+        wm.register_panel_hitboxes(top_owner, bottom_owner);
+        let ratatui_area = ratatui::layout::Rect::new(0, 0, width, 24);
+        let mut backend =
+            term_wm_console::RatatuiBackend::new_simple(Buffer::empty(ratatui_area), ratatui_area);
+        render_panels(&mut backend, wm);
+        render_overlays(&mut backend, wm);
+    }
+
+    fn drive_tab_drag(wm: &mut NoopTopPanelWm, keys: &[WindowKey], width: u16) {
+        use term_wm_core::window::ComponentTag;
+
+        fn dispatch(
+            wm: &mut NoopTopPanelWm,
+            kind: MouseEventKind,
+            column: u16,
+        ) -> EventResult<(Option<WindowKey>, TermWmAction)> {
+            let event = mouse(kind, column, 0);
+            let wm_event =
+                term_wm_core::events::core_event_to_wm(&event).expect("mouse event converts");
+            wm.dispatch_mouse(&wm_event)
+        }
+
+        render_drag_frame(wm, width);
+        let find_first_col = |key: WindowKey| -> u16 {
+            (0..width)
+                .find(|&col| {
+                    wm.get_semantic_component(ComponentTag::TopPanel)
+                        .is_some_and(|p| p.hit_test_window(col, 0) == Some(key))
+                })
+                .unwrap_or_else(|| panic!("tab for {key:?} must be rendered"))
+        };
+        let press_col = find_first_col(keys[2]).saturating_add(1);
+        let drag_col = find_first_col(keys[0]);
+
+        // Route the press through WindowManager hit-testing and mouse
+        // capture, then apply the focus action as the runner would before
+        // the next frame renders the newly active tab.
+        match dispatch(wm, MouseEventKind::Press(MouseButton::Left), press_col) {
+            EventResult::Action((_, TermWmAction::FocusWindow(key))) if key == keys[2] => {
+                wm.focus_app_window(key);
+            }
+            other => panic!("press must focus the source tab, got {other:?}"),
+        }
+
+        // The next frame must not lose the armed drag.
+        render_drag_frame(wm, width);
+
+        let drag_res = dispatch(wm, MouseEventKind::Drag(MouseButton::Left), drag_col);
+        assert!(
+            matches!(drag_res, EventResult::Consumed),
+            "drag under mouse capture must be consumed, got {drag_res:?}"
+        );
+        match dispatch(wm, MouseEventKind::Release(MouseButton::Left), drag_col) {
+            EventResult::Action((_, TermWmAction::ReorderWindow { key, index })) => {
+                assert_eq!(key, keys[2]);
+                assert_eq!(index, 0);
+                wm.reorder_window(key, index);
+            }
+            other => panic!("release must emit ReorderWindow, got {other:?}"),
+        }
+        assert_eq!(
+            wm.build_display_order(),
+            vec![keys[2], keys[0], keys[1]],
+            "the applied reorder must move the source window to the front"
+        );
+    }
+
+    #[test]
+    fn cramped_monocle_tab_drag_reorders_window() {
+        // Regression test for #389: narrow viewport monocle renders the top
+        // panel as an overlay, and tab drags must reorder there too.
+        let (mut wm, keys) = make_drag_wm(false, 40);
+        assert!(wm.is_monocle_cramped(), "test must run in cramped monocle");
+
+        drive_tab_drag(&mut wm, &keys, 40);
+    }
+
+    #[test]
+    fn wide_manual_monocle_tab_drag_reorders_window() {
+        // Manual monocle on a wide viewport keeps panels embedded (not
+        // cramped), and tab drags reordered there before the #389 fix.
+        let (mut wm, keys) = make_drag_wm(true, 100);
+        assert!(wm.is_monocle(), "test must run in monocle");
+        assert!(
+            !wm.is_monocle_cramped(),
+            "wide manual monocle must not be cramped"
+        );
+
+        drive_tab_drag(&mut wm, &keys, 100);
     }
 
     #[test]

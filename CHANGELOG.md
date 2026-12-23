@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 ### Fixed
 
 - Selected terminal text now stays on the originally selected lines while output streams in, instead of sliding onto newer lines as old lines leave the scrollback (#422).
+- Window tabs can now be dragged to reorder them in Monocle mode (#389).
 
 ## [0.10.27-alpha] - 2026-12-22
 
