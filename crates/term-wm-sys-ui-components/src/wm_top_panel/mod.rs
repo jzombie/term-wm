@@ -1252,13 +1252,7 @@ mod tests {
             "drag under mouse capture must be consumed, got {drag_res:?}"
         );
         match dispatch(wm, MouseEventKind::Release(MouseButton::Left), drag_col) {
-            EventResult::Action((
-                _,
-                TermWmAction::ReorderWindow {
-                    key,
-                    index,
-                },
-            )) => {
+            EventResult::Action((_, TermWmAction::ReorderWindow { key, index })) => {
                 assert_eq!(key, keys[2]);
                 assert_eq!(index, 0);
                 wm.reorder_window(key, index);
