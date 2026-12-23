@@ -4,7 +4,9 @@
 //! A generic, window-manager-agnostic widget. The host supplies an ordered list of
 //! `TabItem<K>` (opaque key + label), the active key, and renders it into a rect.
 //! The bar handles its own mouse input (press/select, close-glyph, drag-to-reorder
-//! with a gliding ghost, wheel/edge scrolling) and emits `TabBarEvent<K>`.
+//! with a gliding ghost, wheel/edge scrolling) and emits `TabBarEvent<K>`. Vertical
+//! wheel motion maps onto horizontal scrolling (see
+//! `set_vertical_wheel_scroll_enabled`).
 
 use ratatui::style::{Modifier, Style};
 
@@ -106,6 +108,11 @@ pub struct TabBarComponent<K> {
     items: Vec<TabItem<K>>,
     active_key: Option<K>,
     h_scroll: u16,
+    /// When true, vertical wheel events (`ScrollUp`/`ScrollDown`) advance the
+    /// horizontal scroll position exactly like `ScrollLeft`/`ScrollRight`.
+    /// Hosts that want to reserve the vertical wheel for themselves can
+    /// disable this via `set_vertical_wheel_scroll_enabled(false)`.
+    vertical_wheel_scroll_enabled: bool,
     drag_state: Option<DragState<K>>,
     // Render geometry, reused by the event handlers between frames.
     entries_start_x: i32,
@@ -132,6 +139,7 @@ impl<K: Copy + PartialEq + Eq + std::hash::Hash + std::fmt::Debug + 'static> Tab
             items: Vec::new(),
             active_key: None,
             h_scroll: 0,
+            vertical_wheel_scroll_enabled: true,
             drag_state: None,
             entries_start_x: 0,
             scroll_viewport_width: 0,
@@ -177,6 +185,28 @@ impl<K: Copy + PartialEq + Eq + std::hash::Hash + std::fmt::Debug + 'static> Tab
 
     pub fn items(&self) -> &[TabItem<K>] {
         &self.items
+    }
+
+    /// Enable or disable mapping vertical wheel motion to horizontal
+    /// scrolling. Enabled by default, so a plain mouse wheel over an
+    /// overflowing bar advances it. When disabled, vertical wheel events
+    /// are ignored by the bar and the host may handle them itself.
+    pub fn set_vertical_wheel_scroll_enabled(&mut self, enabled: bool) {
+        self.vertical_wheel_scroll_enabled = enabled;
+    }
+
+    pub fn vertical_wheel_scroll_enabled(&self) -> bool {
+        self.vertical_wheel_scroll_enabled
+    }
+
+    /// Current horizontal scroll offset in columns.
+    pub fn h_scroll(&self) -> u16 {
+        self.h_scroll
+    }
+
+    /// Maximum horizontal scroll offset in columns (0 when the items fit).
+    pub fn max_scroll(&self) -> u16 {
+        self.max_scroll
     }
 
     /// Hit-test a tab by screen coordinates.
@@ -561,6 +591,13 @@ impl<K: Copy + PartialEq + Eq + std::hash::Hash + std::fmt::Debug + 'static>
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
                 self.handle_scroll(mouse.kind)
             }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if self.vertical_wheel_scroll_enabled {
+                    self.handle_scroll(mouse.kind)
+                } else {
+                    EventResult::Ignored
+                }
+            }
             _ => EventResult::Consumed,
         }
     }
@@ -653,12 +690,19 @@ impl<K: Copy + PartialEq + Eq + std::hash::Hash + std::fmt::Debug + 'static> Tab
         EventResult::Consumed
     }
 
+    /// Wheel scrolling: horizontal kinds move directly, and vertical kinds
+    /// map onto the horizontal axis (`ScrollDown` advances right,
+    /// `ScrollUp` advances left) so a plain mouse wheel over an overflowing
+    /// bar scrolls it. Movement saturates at both ends, which also makes
+    /// wheel events a no-op when the bar does not overflow (`max_scroll`
+    /// is 0). Vertical kinds only reach here when the mapping is enabled;
+    /// see `handle_events`.
     fn handle_scroll(&mut self, kind: MouseEventKind) -> EventResult<TabBarEvent<K>> {
         match kind {
-            MouseEventKind::ScrollLeft => {
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollUp => {
                 self.h_scroll = self.h_scroll.saturating_sub(SCROLL_STEP);
             }
-            MouseEventKind::ScrollRight => {
+            MouseEventKind::ScrollRight | MouseEventKind::ScrollDown => {
                 self.h_scroll = self
                     .h_scroll
                     .saturating_add(SCROLL_STEP)
@@ -909,6 +953,99 @@ mod tests {
         assert!(bar.h_scroll > before, "ScrollRight must increase h_scroll");
         bar.handle_events(&mouse(MouseEventKind::ScrollLeft, 0, 0), &c);
         assert!(bar.h_scroll <= before + SCROLL_STEP, "ScrollLeft decreases");
+    }
+
+    #[test]
+    fn vertical_wheel_scrolls_horizontally() {
+        let mut bar = TabBarComponent::<usize>::new();
+        bar.set_items(make_items(&[0, 1, 2, 3, 4, 5, 6, 7], false));
+        bar.set_active(Some(0));
+        let r = rect(0, 0, 30, 1);
+        render_bar(&mut bar, 30, 1, r);
+        assert_eq!(bar.h_scroll, 0, "first tab active, no auto-scroll needed");
+        assert!(bar.max_scroll > SCROLL_STEP * 2, "bar must overflow");
+        let c = ctx();
+
+        // Plain vertical wheel motion advances the horizontal scroll.
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollDown, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, SCROLL_STEP, "ScrollDown advances by one step");
+        bar.handle_events(&mouse(MouseEventKind::ScrollDown, 5, 0), &c);
+        assert_eq!(bar.h_scroll, SCROLL_STEP * 2);
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollUp, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, SCROLL_STEP, "ScrollUp retreats by one step");
+    }
+
+    #[test]
+    fn vertical_wheel_clamps_at_scroll_edges() {
+        let mut bar = TabBarComponent::<usize>::new();
+        bar.set_items(make_items(&[0, 1, 2, 3, 4, 5, 6, 7], false));
+        bar.set_active(Some(0));
+        let r = rect(0, 0, 30, 1);
+        render_bar(&mut bar, 30, 1, r);
+        let c = ctx();
+
+        bar.h_scroll = bar.max_scroll;
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollDown, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, bar.max_scroll, "cannot scroll past the end");
+
+        bar.h_scroll = 0;
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollUp, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, 0, "cannot scroll before the start");
+    }
+
+    #[test]
+    fn vertical_wheel_can_be_disabled() {
+        let mut bar = TabBarComponent::<usize>::new();
+        bar.set_items(make_items(&[0, 1, 2, 3, 4, 5, 6, 7], false));
+        bar.set_active(Some(0));
+        let r = rect(0, 0, 30, 1);
+        render_bar(&mut bar, 30, 1, r);
+        let c = ctx();
+        assert!(
+            bar.vertical_wheel_scroll_enabled(),
+            "vertical mapping is on by default"
+        );
+
+        bar.set_vertical_wheel_scroll_enabled(false);
+        assert!(!bar.vertical_wheel_scroll_enabled());
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollDown, 5, 0), &c);
+        assert!(
+            matches!(res, EventResult::Ignored),
+            "disabled vertical wheel must be ignored so the host can handle it"
+        );
+        assert_eq!(bar.h_scroll, 0, "disabled vertical wheel must not scroll");
+
+        // Horizontal wheel motion is unaffected by the vertical toggle.
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollRight, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, SCROLL_STEP);
+
+        bar.set_vertical_wheel_scroll_enabled(true);
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollUp, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, 0, "re-enabled vertical wheel scrolls again");
+    }
+
+    #[test]
+    fn vertical_wheel_without_overflow_does_not_move() {
+        let mut bar = TabBarComponent::<usize>::new();
+        bar.set_items(make_items(&[0, 1], false));
+        bar.set_active(Some(0));
+        let r = rect(0, 0, 80, 1);
+        render_bar(&mut bar, 80, 1, r);
+        assert_eq!(bar.max_scroll, 0, "two tabs fit without overflowing");
+        let c = ctx();
+
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollDown, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, 0);
+        let res = bar.handle_events(&mouse(MouseEventKind::ScrollUp, 5, 0), &c);
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(bar.h_scroll, 0);
     }
 
     #[test]
