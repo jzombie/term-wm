@@ -53,6 +53,12 @@
         "background": true
     },
     {
+        "label": "ox: scrollback selection stream (manual regression)",
+        "command": "\"{wm.exe}\" --util oxdock .term-wm/.oxdock/scrollback_selection_stream.oxfile",
+        "env": { "TERM_WM_EXE": "{wm.exe}", "TERM_WM_PID": "{wm.pid}" },
+        "environments": ["dev"]
+    },
+    {
         "label": "ox: playground copy diff [compare main]",
         "command": "\"{wm.exe}\" --util oxdock .term-wm/.oxdock/playground_copy.oxfile",
         "env": { "TERM_WM_EXE": "{wm.exe}", "TERM_WM_PID": "{wm.pid}", "WITH_MAIN": "1" },

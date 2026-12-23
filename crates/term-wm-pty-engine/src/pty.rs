@@ -912,7 +912,10 @@ fn parser_read_loop(args: ParserReadLoopArgs) {
                 break;
             }
             Ok(n) => {
-                bytes_received.fetch_add(n, Ordering::Relaxed);
+                // `bytes_received` is incremented below, after this chunk
+                // has been processed into the shared parser under the same
+                // lock the render snapshot takes, so the counter can never
+                // lead the screen contents it describes.
                 bytes_since_render += n;
                 // DSR detection: 65536-byte reads make cross-chunk splitting
                 // of the 4-byte \x1b[6n pattern vanishingly unlikely.
@@ -950,6 +953,7 @@ fn parser_read_loop(args: ParserReadLoopArgs) {
                 {
                     let mut shared = shared_parser.lock().unwrap_or_else(|err| err.into_inner());
                     shared.process(&buf[..n]);
+                    bytes_received.fetch_add(n, Ordering::Relaxed);
                 }
                 esc_trace_chunk(&buf[..n]);
 
