@@ -55,10 +55,19 @@ impl<T> Default for ZOrder<T> {
 }
 
 /// A cyclic focus ring with a single current item.
+///
+/// The ring also records most-recent focus history: every `set_current`
+/// and `advance` call moves the previously current item to the front of
+/// the history (most recent first, duplicates removed, current excluded).
+/// This is the single recording point for focus changes, so consumers do
+/// not duplicate history tracking. When `set_order` prunes the current
+/// item, focus falls back to the most recent history item still in the
+/// new order, and otherwise to the first item.
 #[derive(Debug, Clone)]
 pub struct FocusRing<T> {
     order: Vec<T>,
     current: T,
+    history: Vec<T>,
 }
 
 impl<T: Copy + Eq> FocusRing<T> {
@@ -66,6 +75,7 @@ impl<T: Copy + Eq> FocusRing<T> {
         Self {
             order: vec![current],
             current,
+            history: Vec::new(),
         }
     }
 
@@ -73,16 +83,33 @@ impl<T: Copy + Eq> FocusRing<T> {
         &self.current
     }
 
+    /// Previously focused items, most recent first. The current item is
+    /// never included.
+    pub fn history(&self) -> &[T] {
+        &self.history
+    }
+
     pub fn set_current(&mut self, id: T) {
+        if id == self.current {
+            return;
+        }
+        self.history.retain(|item| *item != id);
+        self.history.insert(0, self.current);
         self.current = id;
     }
 
     pub fn set_order(&mut self, order: Vec<T>) {
         self.order = order;
+        self.history.retain(|item| self.order.contains(item));
         if !self.order.contains(&self.current)
-            && let Some(first) = self.order.first().copied()
+            && let Some(fallback) = self
+                .history
+                .first()
+                .copied()
+                .or_else(|| self.order.first().copied())
         {
-            self.current = first;
+            self.history.retain(|item| *item != fallback);
+            self.current = fallback;
         }
     }
 
@@ -105,7 +132,8 @@ impl<T: Copy + Eq> FocusRing<T> {
         } else {
             (pos + len - 1).rem_euclid(len)
         };
-        self.current = self.order[next];
+        let next = self.order[next];
+        self.set_current(next);
         self.current
     }
 }
@@ -184,5 +212,29 @@ mod tests {
         let mut ring = FocusRing::new(1);
         ring.set_order(vec![2, 3]);
         assert_eq!(*ring.current(), 2);
+    }
+
+    #[test]
+    fn focus_ring_records_most_recent_history() {
+        let mut ring = FocusRing::new(1);
+        ring.set_order(vec![1, 2, 3]);
+        ring.set_current(2);
+        ring.set_current(3);
+        ring.set_current(2);
+        assert_eq!(ring.history(), &[3, 1]);
+    }
+
+    #[test]
+    fn focus_ring_advance_records_history_and_set_order_uses_it() {
+        let mut ring = FocusRing::new(1);
+        ring.set_order(vec![1, 2, 3]);
+        assert_eq!(ring.advance(true), 2);
+        assert_eq!(ring.advance(true), 3);
+        assert_eq!(ring.history(), &[2, 1]);
+        // Pruning current (3) falls back to the most recent previous
+        // item still in the order (2), not the first item (1).
+        ring.set_order(vec![1, 2]);
+        assert_eq!(*ring.current(), 2);
+        assert_eq!(ring.history(), &[1]);
     }
 }

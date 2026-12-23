@@ -4,6 +4,7 @@ use crate::events::{Event, MouseEventKind};
 use super::WindowManager;
 use crate::actions::{EventResult, TermWmAction};
 use crate::window::WindowKey;
+use crate::window::entry::WindowState;
 
 impl<C: Component<TermWmAction>, L: WmComponent, O: Overlay<TermWmAction>> WindowManager<C, L, O> {
     pub fn set_focus_order(&mut self, order: Vec<WindowKey>) {
@@ -91,7 +92,14 @@ impl<C: Component<TermWmAction>, L: WmComponent, O: Overlay<TermWmAction>> Windo
             self.focus.set_order(Vec::new());
             return;
         }
-        let active: BTreeSet<_> = active_keys.iter().copied().collect();
+        // Only focus-eligible windows may enter the ring: an `Iconic` or
+        // `Unmapped` key passed in `active_keys` must never become the
+        // `set_order` fallback focus (#399).
+        let active: BTreeSet<_> = active_keys
+            .iter()
+            .copied()
+            .filter(|key| self.is_focus_eligible(*key))
+            .collect();
         let mut next_order: Vec<WindowKey> = Vec::with_capacity(active.len());
         let mut seen: BTreeSet<WindowKey> = BTreeSet::new();
 
@@ -101,11 +109,21 @@ impl<C: Component<TermWmAction>, L: WmComponent, O: Overlay<TermWmAction>> Windo
             }
         }
         for &key in active_keys {
-            if seen.insert(key) {
+            if active.contains(&key) && seen.insert(key) {
                 next_order.push(key);
             }
         }
+        // `set_order` is the single prune handler: when the focused
+        // window leaves the ring it falls back to the most recently
+        // focused remaining window recorded in the ring history (#399).
         self.focus.set_order(next_order);
+    }
+
+    /// Whether `key` can receive focus: the window still exists and is not
+    /// `Unmapped` or `Iconic` (minimized), so it is not hidden from the user.
+    pub(super) fn is_focus_eligible(&self, key: WindowKey) -> bool {
+        self.window(key)
+            .is_some_and(|w| !matches!(w.state(), WindowState::Unmapped | WindowState::Iconic))
     }
 
     pub(crate) fn advance_focus(&mut self, forward: bool) {
@@ -124,8 +142,33 @@ impl<C: Component<TermWmAction>, L: WmComponent, O: Overlay<TermWmAction>> Windo
         self.set_tab_outline_mode(crate::constants::TAB_OUTLINE_DURATION);
     }
 
+    /// Move focus away from the current window, which is closing,
+    /// unmapping, minimizing, or exiting (shell exit funnels through
+    /// `close_window` into the same unmap transition), to the most
+    /// recently focused eligible window instead of the first window
+    /// (#399). History is recorded centrally by the focus ring on every
+    /// focus change, so every departure path resolves through this one
+    /// resolver. When no history entry is eligible (for example focus
+    /// was set without recorded history), fall back to the first
+    /// eligible window in the ring.
     pub(super) fn select_fallback_focus(&mut self) {
-        if let Some(fallback) = self.focus.order().first().copied() {
+        let departing = *self.focus.current();
+        let eligible =
+            |candidate: &WindowKey| *candidate != departing && self.is_focus_eligible(*candidate);
+        let fallback = self
+            .focus
+            .history()
+            .iter()
+            .find(|candidate| eligible(candidate))
+            .copied()
+            .or_else(|| {
+                self.focus
+                    .order()
+                    .iter()
+                    .find(|candidate| eligible(candidate))
+                    .copied()
+            });
+        if let Some(fallback) = fallback {
             self.focus.set_current(fallback);
         }
     }

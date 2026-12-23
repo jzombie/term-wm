@@ -607,6 +607,12 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
                 if *self.focus.current() == key {
                     self.select_fallback_focus();
                 }
+                // Prune the minimized window from the focus ring right
+                // away, mirroring the `Unmapped` arm below, so it cannot
+                // linger at the front of the ring history or be picked
+                // as a later fallback focus (#399). Restoring via
+                // `Iconic -> Mapped` re-adds it through `focus_add`.
+                self.remove_from_focus_ring(key);
                 self.detach_from_tiling_layout(key);
             }
             (WindowState::Iconic, WindowState::Mapped) => {
@@ -643,10 +649,16 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
                 self.managed_draw_order.retain(|x| *x != key);
                 self.regions.remove(key);
                 self.scroll.remove(&key);
-                self.remove_from_focus_ring(key);
+                // Resolve focus through the single fallback resolver
+                // before removing `key` from the ring, so the resolver
+                // (which checks window eligibility) is the one decision
+                // maker here; the ring `set_order` fallback in
+                // `remove_from_focus_ring` then only prunes history
+                // (#399).
                 if *self.focus.current() == key {
                     self.select_fallback_focus();
                 }
+                self.remove_from_focus_ring(key);
                 self.detach_from_tiling_layout(key);
             }
             (WindowState::Unmapped, WindowState::Mapped) => {
@@ -1097,14 +1109,18 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
         self.tap_swap_state.as_ref().and_then(|s| s.target_key)
     }
 
-    /// Remove a key from the focus ring's order (called after closing a window).
+    /// Remove a key from the focus ring's order (called after closing a
+    /// window or minimizing it). Retained keys must also be
+    /// focus-eligible, so `FocusRing::set_order` can never fall back to
+    /// an `Iconic` (minimized) or `Unmapped` window when the current
+    /// window is pruned (#399).
     fn remove_from_focus_ring(&mut self, key: WindowKey) {
         let order: Vec<WindowKey> = self
             .focus
             .order()
             .iter()
             .copied()
-            .filter(|k| *k != key)
+            .filter(|k| *k != key && self.is_focus_eligible(*k))
             .collect();
         self.focus.set_order(order);
     }
@@ -4054,6 +4070,11 @@ mod tests {
         wm.restore_minimized(keys[0]);
         assert_eq!(wm.window_state(keys[0]), Some(WindowState::Mapped));
 
+        // Minimizing the focused window cycled focus to keys[1] (#399), so
+        // focus the restored window explicitly, as the FocusWindow action
+        // path does, before shifting focus away from it below.
+        wm.focus_window_key(keys[0]);
+
         // Focus the OTHER window → triggers auto-unmaximize on keys[0]
         wm.focus_window_key(keys[1]);
         assert_eq!(wm.focused_window(), keys[1]);
@@ -4435,9 +4456,16 @@ mod tests {
         wm.focus.set_order(Vec::new());
         wm.select_fallback_focus();
 
-        // Populated order → selects first item
+        // Populated order with no recorded history yet: `set_order`
+        // above leaves current on keys[1] (its first item), and the
+        // fallback picks the first other eligible window (#399).
         let keys = make_keys(&mut wm, 2);
         wm.focus.set_order(vec![keys[1], keys[0]]);
+        wm.select_fallback_focus();
+        assert_eq!(*wm.focus.current(), keys[0]);
+
+        // That shift recorded keys[1] in the ring history, so the next
+        // fallback returns to the most recently focused window.
         wm.select_fallback_focus();
         assert_eq!(*wm.focus.current(), keys[1]);
     }
@@ -4609,6 +4637,222 @@ mod tests {
 
         // Fallback on an empty ring — should not panic
         wm.select_fallback_focus();
+    }
+
+    fn make_fallback_wm() -> WindowManager<TestComponent> {
+        WindowManager::<TestComponent>::with_config(
+            WmConfig::default(),
+            Arc::new(AppContext::new("test", "0.0.0")),
+            None,
+            crate::window::LayerManager::new(),
+            std::collections::HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn close_window_focuses_most_recently_focused_window() {
+        // Focus history keys[0] -> keys[2] -> keys[1], then close
+        // keys[1]. The most recently focused window is keys[2], which is
+        // neither the ring predecessor of keys[1] (keys[0]) nor the
+        // first remaining window (keys[0]) (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 4);
+
+        wm.focus_window_key(keys[2]);
+        wm.focus_window_key(keys[1]);
+        wm.close_window(keys[1]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "closing the focused window focuses the most recently focused window"
+        );
+
+        // Closing keys[2] next returns to keys[0]: it was focused before
+        // keys[1] in the surviving history (keys[3] was never focused).
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "the next close follows the surviving most-recent history"
+        );
+    }
+
+    #[test]
+    fn close_window_focuses_sole_history_entry() {
+        // Only one explicit focus change from the initial window, so the
+        // recorded history holds just that initial window. Closing the
+        // focused window still leaves focus on an eligible window
+        // instead of the closed one (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[2]);
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "the sole history entry receives focus"
+        );
+    }
+
+    #[test]
+    fn close_unfocused_window_keeps_focus() {
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[1]);
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[1],
+            "closing a window behind the focused one leaves focus unchanged"
+        );
+
+        wm.close_window(keys[0]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[1],
+            "closing a window ahead of the focused one leaves focus unchanged"
+        );
+    }
+
+    #[test]
+    fn minimize_focused_window_focuses_most_recent_window() {
+        // Same unified resolver as close: history keys[0] -> keys[2],
+        // then minimize keys[2] focuses keys[0], not its ring
+        // predecessor keys[1] (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[2]);
+        wm.minimize_window(keys[2]);
+        assert_eq!(
+            wm.window_state(keys[2]),
+            Some(WindowState::Iconic),
+            "minimized window is iconic"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "minimizing the focused window focuses the most recently focused window"
+        );
+    }
+
+    #[test]
+    fn rebuild_focus_ring_falls_back_to_most_recent_window() {
+        // Pruning the focused window from the ring during a layout pass
+        // goes through the same ring history: focus history
+        // keys[0] -> keys[2] -> keys[1], then pruning keys[1] focuses
+        // keys[2], not the first active window keys[0] (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 4);
+
+        wm.focus_window_key(keys[2]);
+        wm.focus_window_key(keys[1]);
+        wm.rebuild_focus_ring(&[keys[0], keys[2], keys[3]]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "pruned focus falls back to the most recently focused remaining window"
+        );
+    }
+
+    #[test]
+    fn close_last_mapped_window_does_not_focus_minimized_window() {
+        // Minimize the focused window, then close the only remaining
+        // mapped window without a layout pass in between. Focus must
+        // not land on the minimized window through the ring prune
+        // fallback (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 2);
+
+        wm.focus_window_key(keys[0]);
+        wm.minimize_window(keys[0]);
+        assert_eq!(
+            wm.window_state(keys[0]),
+            Some(WindowState::Iconic),
+            "keys[0] is minimized"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[1],
+            "minimizing the focused window focuses keys[1]"
+        );
+
+        wm.close_window(keys[1]);
+        assert_ne!(
+            *wm.focus.current(),
+            keys[0],
+            "closing the last mapped window must not focus the minimized window"
+        );
+        assert!(
+            !wm.focus.order().contains(&keys[0]),
+            "the minimized window stays out of the focus ring"
+        );
+    }
+
+    #[test]
+    fn unfocused_restore_after_minimize_does_not_steal_later_fallback() {
+        // Focus history keys[0] -> keys[2] -> keys[1], minimize keys[1]
+        // (focus falls back to keys[2]), then restore keys[1] without
+        // focusing it. Closing keys[2] afterwards must fall back to
+        // keys[0], the most recently focused window, not to keys[1]
+        // just because keys[1] sat at the front of the ring history
+        // while minimized (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[0]);
+        wm.focus_window_key(keys[2]);
+        wm.focus_window_key(keys[1]);
+        wm.minimize_window(keys[1]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "minimizing keys[1] focuses the most recently focused window"
+        );
+
+        wm.restore_minimized(keys[1]);
+        assert_eq!(
+            wm.window_state(keys[1]),
+            Some(WindowState::Mapped),
+            "keys[1] is restored"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "restoring without focusing leaves focus on keys[2]"
+        );
+
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "the later close falls back to keys[0], not the restored keys[1]"
+        );
+    }
+
+    #[test]
+    fn rebuild_focus_ring_excludes_iconic_windows() {
+        // An `Iconic` key handed to `rebuild_focus_ring` must not
+        // re-enter the ring or receive focus through the `set_order`
+        // fallback (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[2]);
+        wm.minimize_window(keys[0]);
+        wm.rebuild_focus_ring(&[keys[0], keys[1], keys[2]]);
+
+        assert!(
+            !wm.focus.order().contains(&keys[0]),
+            "the minimized window stays out of the rebuilt focus ring"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "focus stays on the mapped window"
+        );
     }
 
     #[test]
@@ -6397,10 +6641,16 @@ mod tests {
             Some(&target_key),
             "Restored window must be top of draw order"
         );
+        // Minimizing the focused target moved focus to the secondary
+        // window through the unified fallback (#399; the only recorded
+        // history entry was the initial placeholder, so the first
+        // eligible window won), and restoring alone does not steal focus
+        // back; the FocusWindow action focuses the restored window
+        // explicitly.
         assert_eq!(
             *wm.focus.current(),
-            target_key,
-            "Restored window must have focus"
+            secondary_key,
+            "Focus stays on the fallback window after restore"
         );
     }
 
