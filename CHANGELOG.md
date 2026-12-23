@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- Selected terminal text now stays on the originally selected lines while output streams in, instead of sliding onto newer lines as old lines leave the scrollback (#422).
+
 ## [0.10.27-alpha] - 2026-12-22
 
 ### Fixed

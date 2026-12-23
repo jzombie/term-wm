@@ -311,6 +311,48 @@ impl SelectionController {
         }
     }
 
+    /// Shift every stored row up by `shift` rows, keeping the selection
+    /// anchored to the same content lines after the lines occupying the
+    /// front of the content space were dropped (for example, terminal
+    /// scrollback evictions): each retained line drops one index per
+    /// dropped line. A position on a dropped line collapses to `(0, 0)`,
+    /// so a partially dropped range starts at the first retained row and
+    /// a fully dropped range collapses to empty at the origin instead of
+    /// reappearing on the oldest retained row. Columns are unchanged.
+    pub fn shift_selection_rows(&mut self, shift: usize) {
+        if shift == 0 {
+            return;
+        }
+        fn shifted(pos: LogicalPosition, shift: usize) -> LogicalPosition {
+            if pos.row < shift {
+                LogicalPosition::new(0, 0)
+            } else {
+                LogicalPosition::new(pos.row - shift, pos.column)
+            }
+        }
+        if let Some(anchor) = self.state.anchor {
+            self.state.anchor = Some(shifted(anchor, shift));
+        }
+        if let Some(cursor) = self.state.cursor {
+            self.state.cursor = Some(shifted(cursor, shift));
+        }
+        if let Some(start) = self.state.word_anchor_start {
+            self.state.word_anchor_start = Some(shifted(start, shift));
+        }
+        if let Some(end) = self.state.word_anchor_end {
+            self.state.word_anchor_end = Some(shifted(end, shift));
+        }
+        if let Some(click_pos) = self.state.last_click_pos {
+            if click_pos.row < shift {
+                self.state.last_click_pos = None;
+                self.state.last_click_at = None;
+                self.state.click_count = 0;
+            } else {
+                self.state.last_click_pos = Some(shifted(click_pos, shift));
+            }
+        }
+    }
+
     /// True when a non-empty selection exists.
     pub fn has_selection(&self) -> bool {
         self.selection_range().is_some_and(|r| r.is_non_empty())
@@ -906,6 +948,75 @@ mod tests {
         let range = controller.finish_drag().expect("selection should exist");
         assert_eq!(range.normalized().end.column, 5);
         assert!(controller.has_selection());
+    }
+
+    #[test]
+    fn shift_selection_rows_moves_range_up() {
+        let mut controller = SelectionController::new();
+        controller.begin_word_selection(SelectionRange {
+            start: LogicalPosition::new(10, 2),
+            end: LogicalPosition::new(12, 5),
+        });
+        controller.shift_selection_rows(3);
+        let range = controller.selection_range().unwrap().normalized();
+        assert_eq!(
+            range,
+            SelectionRange {
+                start: LogicalPosition::new(7, 2),
+                end: LogicalPosition::new(9, 5),
+            },
+            "retained lines drop one index per dropped line"
+        );
+
+        controller.shift_selection_rows(0);
+        assert_eq!(
+            controller.selection_range().unwrap().normalized(),
+            range,
+            "zero shift is a no-op"
+        );
+    }
+
+    #[test]
+    fn shift_selection_rows_clips_evicted_start_to_origin() {
+        let mut controller = SelectionController::new();
+        controller.begin_drag(LogicalPosition::new(2, 5));
+        controller.update_drag(LogicalPosition::new(10, 3));
+        controller.shift_selection_rows(4);
+        let range = controller.selection_range().unwrap().normalized();
+        assert_eq!(
+            range,
+            SelectionRange {
+                start: LogicalPosition::new(0, 0),
+                end: LogicalPosition::new(6, 3),
+            },
+            "a start on a dropped line clips to the first retained row"
+        );
+        assert!(controller.has_selection());
+    }
+
+    #[test]
+    fn shift_selection_rows_fully_evicted_becomes_empty() {
+        let mut controller = SelectionController::new();
+        controller.begin_drag(LogicalPosition::new(1, 2));
+        controller.update_drag(LogicalPosition::new(3, 4));
+        controller.shift_selection_rows(5);
+        assert!(
+            !controller.has_selection(),
+            "a fully evicted range must not reappear on the oldest retained row"
+        );
+    }
+
+    #[test]
+    fn shift_selection_rows_resets_click_tracking_for_evicted_press() {
+        let mut controller = SelectionController::new();
+        let t0 = Instant::now();
+        assert_eq!(controller.note_click_at(LogicalPosition::new(2, 0), t0), 1);
+        controller.shift_selection_rows(5);
+        assert_eq!(
+            controller.note_click_at(LogicalPosition::new(0, 0), t0 + Duration::from_millis(10)),
+            1,
+            "an evicted press must not count toward a double click at the origin"
+        );
     }
 
     #[test]

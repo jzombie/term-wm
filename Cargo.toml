@@ -262,6 +262,12 @@ tokio = { workspace = true }
 [lints]
 workspace = true
 
+# Temporary local link to the sibling term-wm-vt100 checkout (issue #422
+# branch, same name). Remove this patch and bump the term-wm-vt100
+# workspace dependency version once the fork change is published.
+[patch.crates-io]
+term-wm-vt100 = { path = "../term-wm-vt100" }
+
 [profile.release]
 lto = true
 codegen-units = 1

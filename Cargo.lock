@@ -4145,8 +4145,6 @@ dependencies = [
 [[package]]
 name = "term-wm-vt100"
 version = "0.18.1-patch.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b6bad3a07b798447444c3984ceffc1e11748b6433af8eabc9dacc956bd7b88"
 dependencies = [
  "itoa",
  "unicode-width",

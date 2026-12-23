@@ -83,6 +83,16 @@ pub struct TerminalComponent {
     selection_enabled: bool,
     last_scrollback: Cell<usize>,
     last_max_scrollback: Cell<usize>,
+    /// `(alternate_screen, evicted_rows)` pair as of the last selection
+    /// sync. The evicted-row counter is per grid in the parser (primary
+    /// and alternate screen keep separate counters), so the mode must be
+    /// stored alongside the count: a sync that observes a different mode
+    /// than the baseline resets the baseline (and clears the selection,
+    /// whose positions refer to the other grid) instead of subtracting
+    /// counts across grids. `None` until the first sync, so output
+    /// emitted before the first render does not retroactively shift a
+    /// selection.
+    last_scrollback_evicted_rows: Cell<Option<(bool, u64)>>,
     last_mode_suppressed_scroll: Cell<bool>,
     reported_alt_screen: Cell<bool>,
     window_key: Option<term_wm_core::window::WindowKey>,
@@ -134,6 +144,13 @@ impl Component<TermWmAction> for TerminalComponent {
                 EventResult::Action(TermWmAction::KeyToBytes(bytes))
             }
             Event::Mouse(mouse) => {
+                // Re-anchor stored selection rows to the live eviction
+                // epoch before mouse handling writes new positions from
+                // live pane state. Without this, a drag update processed
+                // after streamed output evicted rows would store the
+                // cursor in the new epoch while the anchor stayed in the
+                // old one, and the next render sync would shift both.
+                self.sync_selection_to_scrollback_evictions();
                 let area = ctx.screen_area().unwrap_or_default();
 
                 // Mouse capture is split from keyboard Direct Mode: the app
@@ -329,6 +346,7 @@ impl Component<TermWmAction> for TerminalComponent {
         if !self.selection_enabled {
             return SelectionStatus::default();
         }
+        self.sync_selection_to_scrollback_evictions();
         let sel = self.selection.borrow();
         SelectionStatus {
             active: sel.has_selection(),
@@ -340,11 +358,29 @@ impl Component<TermWmAction> for TerminalComponent {
         if !self.selection_enabled {
             return None;
         }
+        // Single lock: sync the selection to the eviction epoch and read
+        // the text from the same locked parser, so output processed
+        // between two lock acquisitions cannot shift the copied lines
+        // out from under the stored range. The retained scrollback
+        // count is probed from this locked screen inside the extraction
+        // (see `selection_text_for_range_locked`), not read from the
+        // pane beforehand: a pre-lock `pane.max_scrollback()` probe
+        // would take the parser lock a second time on probing panes
+        // and could go stale if scrollback grew or cleared between
+        // the two acquisitions.
+        let mut pane = self.pane.borrow_mut();
+        let parser_arc = pane.shared_parser();
+        let mut parser = parser_arc.lock().unwrap_or_else(|err| err.into_inner());
+        let (alt_screen, evicted_rows) = {
+            let screen = parser.screen();
+            (screen.alternate_screen(), screen.scrollback_evicted_rows())
+        };
+        self.sync_selection_to_evicted_count(alt_screen, evicted_rows);
         let range = self.selection.borrow().selection_range()?.normalized();
         if !range.is_non_empty() {
             return None;
         }
-        self.selection_text_for_range(range)
+        Self::selection_text_for_range_locked(&mut parser, range)
     }
 
     fn clear_selection(&mut self) {
@@ -420,6 +456,7 @@ impl TerminalComponent {
             selection_enabled: false,
             last_scrollback: Cell::new(0),
             last_max_scrollback: Cell::new(0),
+            last_scrollback_evicted_rows: Cell::new(None),
             last_mode_suppressed_scroll: Cell::new(false),
             reported_alt_screen: Cell::new(false),
             window_key: None,
@@ -626,6 +663,19 @@ impl TerminalComponent {
             pane.scrollback()
         };
 
+        // 2a. PRE-SYNC THE SELECTION BEFORE DRAG MAINTENANCE reads live
+        //     pane state. Maintenance writes the drag cursor from live
+        //     scrollback/max values, so the stored anchor must first be
+        //     re-anchored to the current eviction epoch (issue #422);
+        //     otherwise anchor and cursor end up in different epochs and
+        //     the snapshot sync in step 4 shifts both. Only an active
+        //     drag rewrites positions here, so only then is the extra
+        //     lock worthwhile.
+        let drag_active = self.selection.borrow().is_dragging();
+        if drag_active {
+            self.sync_selection_to_scrollback_evictions();
+        }
+
         // 2. MAINTAIN DRAG SELECTION — using accurate, freshly-pulled scroll state
         {
             let mut sel_guard = self.selection.borrow_mut();
@@ -652,13 +702,57 @@ impl TerminalComponent {
         }
         self.last_scrollback.set(new_sb);
 
-        // 4. Shadow to clipped Rect for ratatui rendering
+        // 4. SNAPSHOT THE SCREEN AND RE-ANCHOR THE SELECTION TO IT,
+        //    cloned once here, after drag maintenance and the scroll
+        //    push-back above, and used as the render source below.
+        //    Taking the clone after step 2 means an autoscroll triggered
+        //    by drag maintenance is drawn this frame at its new offset
+        //    (no one-frame lag, no highlight computed at the new offset
+        //    drawn over the stale viewport), and syncing against this
+        //    clone's mode and evicted-row count (instead of locking the
+        //    parser separately) keeps the anchor, the highlight row
+        //    base, and the rendered text in the same eviction epoch even
+        //    if the reader thread processes more output later in the
+        //    frame (issue #422). The clone is detached, so probing its
+        //    scrollback length for the row base cannot disturb the pane.
+        // Call sync_screen() to handle DSR, foreground polling.
+        pane.sync_screen();
+        // Clone screen once under lock then drop before heavy
+        // iteration. Holding Arc<Mutex<Parser>> for O(rows*cols) blocks
+        // the PTY reader's process(&buf) under heavy output and causes
+        // the Windows deadlock when toggling tiling (resize) while the
+        // CPU is saturated. `bytes_received` is read under the same lock
+        // immediately before cloning, and the PTY reader increments it
+        // only after processing under that lock, so the count stamped
+        // into the link-overlay signature can never lead the cloned
+        // screen contents.
+        let parser_arc = pane.shared_parser();
+        let (mut screen, bytes_seen, alt_screen_now, evicted_now) = {
+            let parser = parser_arc.lock().unwrap_or_else(|err| err.into_inner());
+            let bytes_seen = pane.bytes_received();
+            let screen = parser.screen().clone();
+            let alt_screen_now = screen.alternate_screen();
+            let evicted_now = screen.scrollback_evicted_rows();
+            (screen, bytes_seen, alt_screen_now, evicted_now)
+        };
+        let snapshot_offset = screen.scrollback();
+        screen.set_scrollback(usize::MAX);
+        let snapshot_used = screen.scrollback();
+        screen.set_scrollback(snapshot_offset);
+        let snapshot_row_base = snapshot_used.saturating_sub(snapshot_offset);
+        self.sync_selection_to_evicted_count(alt_screen_now, evicted_now);
+
+        // 5. Shadow to clipped Rect for ratatui rendering
         let area = layout_rect_to_clipped_rect(area);
 
-        let scrollback_value = new_sb;
+        // Cursor visibility, the link-overlay signature, and the selection
+        // row base all describe the snapshot actually being drawn, so they
+        // come from the clone taken in step 4, not from live pane state
+        // that may have moved on since (reader evictions after the
+        // snapshot). `new_sb` above still feeds the scroll-sync baseline.
+        let scrollback_value = snapshot_offset;
         let show_cursor = scrollback_value == 0;
-        let used = pane.max_scrollback();
-        let selection_row_base = used.saturating_sub(scrollback_value);
+        let selection_row_base = snapshot_row_base;
         let selection_range = if self.selection_enabled {
             self.selection
                 .borrow()
@@ -680,20 +774,10 @@ impl TerminalComponent {
         let start_col = visible.x.saturating_sub(area.x);
         let start_row = visible.y.saturating_sub(area.y);
 
-        // Call sync_screen() to handle DSR, foreground polling.
-        pane.sync_screen();
+        // `screen` is the snapshot cloned in step 4; sync_screen() was
+        // already called there before cloning, and `bytes_seen` was read
+        // under the same lock immediately before the clone.
 
-        // Clone screen once under lock then drop before heavy iteration.
-        // Holding Arc<Mutex<Parser>> for O(rows*cols) blocks the PTY reader's
-        // process(&buf) under heavy output and causes the Windows deadlock
-        // when toggling tiling (resize) while the CPU is saturated.
-        let screen = {
-            let parser_arc = pane.shared_parser();
-            let parser = parser_arc.lock().unwrap_or_else(|err| err.into_inner());
-            parser.screen().clone()
-        };
-
-        let bytes_seen = pane.bytes_received();
         let signature = OverlaySignature::new(
             bytes_seen,
             scrollback_value,
@@ -985,6 +1069,66 @@ pub fn default_shell_command() -> CommandBuilder {
 }
 
 impl TerminalComponent {
+    /// Shift the stored selection by the number of scrollback rows the
+    /// pane evicted since the last sync (issue #422). Selection rows are
+    /// combined scrollback-plus-viewport indexes, and each eviction drops
+    /// every retained line by one index, so without this shift a selection
+    /// made in scrollback slides onto newer lines while output streams.
+    /// Must run before any code writes new positions into the controller
+    /// from live pane state (mouse drags, drag maintenance) or reads the
+    /// stored range against live content, otherwise endpoints from
+    /// different eviction epochs get shifted together. Idempotent within
+    /// a frame: the baseline advances on every call.
+    fn sync_selection_to_scrollback_evictions(&self) {
+        // Read the mode and the counter from the same locked screen, so
+        // the pair always describes one grid even if a full-screen app
+        // toggles the alternate screen concurrently.
+        let (alt_screen_now, evicted_now) = {
+            let mut pane = self.pane.borrow_mut();
+            let parser_arc = pane.shared_parser();
+            let parser = parser_arc.lock().unwrap_or_else(|err| err.into_inner());
+            let screen = parser.screen();
+            (screen.alternate_screen(), screen.scrollback_evicted_rows())
+        };
+        self.sync_selection_to_evicted_count(alt_screen_now, evicted_now);
+    }
+
+    /// Baseline-advancing core of the eviction sync, taking the mode and
+    /// count from a caller-held locked screen or snapshot so the render
+    /// path can sync against the exact screen clone it is about to draw
+    /// instead of locking the parser a second time (which would let
+    /// output processed between the two locks desynchronize the
+    /// highlight from the cloned text).
+    ///
+    /// The parser counter is per grid (see
+    /// `Screen::scrollback_evicted_rows` in term-wm-vt100), so when the
+    /// observed mode differs from the baseline mode the baseline resets
+    /// without shifting and the selection clears: its stored positions
+    /// address the other grid's content, and subtracting counts across
+    /// grids would invent evictions that never happened on either grid
+    /// (the phantom-shift half of issue #422 across an alternate-screen
+    /// round trip).
+    fn sync_selection_to_evicted_count(&self, alt_screen_now: bool, evicted_now: u64) {
+        let delta = match self.last_scrollback_evicted_rows.get() {
+            Some((previous_alt_screen, previous_count))
+                if previous_alt_screen == alt_screen_now =>
+            {
+                evicted_now.saturating_sub(previous_count)
+            }
+            Some(_) => {
+                self.selection.borrow_mut().clear();
+                0
+            }
+            None => 0,
+        };
+        self.last_scrollback_evicted_rows
+            .set(Some((alt_screen_now, evicted_now)));
+        if delta > 0 {
+            let shift = usize::try_from(delta).unwrap_or(usize::MAX);
+            self.selection.borrow_mut().shift_selection_rows(shift);
+        }
+    }
+
     fn scroll_scrollback(&mut self, delta: isize) {
         let pane = self.pane.get_mut();
         let current = pane.scrollback() as isize;
@@ -1009,15 +1153,18 @@ impl TerminalComponent {
         ))
     }
 
-    fn selection_text_for_range(&self, range: SelectionRange) -> Option<String> {
-        let mut pane = self.pane.borrow_mut();
-
-        // 1. SAFE EXTRACTION: Get max_scrollback BEFORE locking the parser
-        // This prevents Mutex deadlocks if the pane internally accesses the parser.
-        let max_scrollback = pane.max_scrollback();
-
-        let parser_arc = pane.shared_parser();
-        let mut parser = parser_arc.lock().unwrap_or_else(|err| err.into_inner());
+    /// Extraction core of `selection_text`, running against a parser the
+    /// caller already locked (and synced the selection against). The
+    /// retained scrollback count is probed from this locked screen, so
+    /// the pane coordinate mapping below uses the same epoch as the
+    /// sync and the copied rows, with no second lock acquisition (some
+    /// panes lock the parser internally to report `max_scrollback`,
+    /// which would deadlock here, and a pre-lock read could go stale
+    /// if scrollback grew or cleared in between).
+    fn selection_text_for_range_locked(
+        parser: &mut term_wm_vt100::Parser,
+        range: SelectionRange,
+    ) -> Option<String> {
         let screen = parser.screen_mut();
 
         let (viewport_rows, cols) = screen.size();
@@ -1027,15 +1174,21 @@ impl TerminalComponent {
 
         let guard = ScrollbackGuard::new(screen);
 
-        // 2. BOUNDED PROBE: Use the known max_scrollback instead of usize::MAX.
-        // This prevents O(N) CPU hangs and integer overflow panics.
-        guard.screen.set_scrollback(max_scrollback);
+        // Probe the exact retained scrollback count from the locked
+        // screen. `set_scrollback` clamps to the retained length, so
+        // this is an O(1) field read even with `usize::MAX` (the render
+        // snapshot probes its clone the same way); the guard restores
+        // the original offset on drop, including on the early returns
+        // below.
+        guard.screen.set_scrollback(usize::MAX);
         let vt100_max_scrollback = guard.screen.scrollback();
         let vt100_total_lines = vt100_max_scrollback + viewport_rows as usize;
 
-        // Map Pane coordinates to vt100 coordinates
-        let offset_from_pane_to_vt100 = max_scrollback.saturating_sub(vt100_max_scrollback);
-
+        // Stored selection rows are combined scrollback-plus-viewport
+        // indexes (the eviction sync above keeps them in this locked
+        // epoch), and panes report `max_scrollback` as the retained
+        // count in that same space, so no pane-to-vt100 offset
+        // translation is needed here.
         let mut end_row = range.end.row;
         let mut end_col = range.end.column;
         if end_col == 0 && end_row > range.start.row {
@@ -1043,8 +1196,8 @@ impl TerminalComponent {
             end_col = cols as usize;
         }
 
-        let vt100_start_row = range.start.row.saturating_sub(offset_from_pane_to_vt100);
-        let vt100_end_row = end_row.saturating_sub(offset_from_pane_to_vt100);
+        let vt100_start_row = range.start.row;
+        let vt100_end_row = end_row;
 
         // Clamp to actual vt100 bounds
         let vt100_start_row = vt100_start_row.min(vt100_total_lines.saturating_sub(1));
@@ -1058,7 +1211,7 @@ impl TerminalComponent {
 
         let mut result = String::new();
 
-        // Paginate using the translated vt100 coordinates
+        // Paginate using the combined vt100 coordinates
         for absolute_row in vt100_start_row..=vt100_end_row {
             let viewport_start = absolute_row.min(vt100_max_scrollback);
             let offset = vt100_max_scrollback - viewport_start;
@@ -1292,6 +1445,12 @@ struct TestPane {
     parser: std::sync::Arc<std::sync::Mutex<term_wm_vt100::Parser>>,
     current_scrollback: usize,
     max_sb: usize,
+    /// When set, `max_scrollback` reports this simulated used value
+    /// instead of probing the parser. Scroll-sync tests use it to
+    /// simulate a populated scrollback on an otherwise empty parser;
+    /// selection tests use the default probing behavior, matching the
+    /// real `Pty` pane.
+    reported_max_scrollback: Option<usize>,
     alt_screen: bool,
     pending_title: Option<String>,
     kill_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1308,6 +1467,7 @@ impl TestPane {
             ))),
             current_scrollback: 0,
             max_sb,
+            reported_max_scrollback: None,
             alt_screen: false,
             pending_title: None,
             kill_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1324,6 +1484,7 @@ impl TestPane {
             ))),
             current_scrollback: 0,
             max_sb,
+            reported_max_scrollback: None,
             alt_screen: false,
             pending_title: None,
             kill_count: std::sync::Arc::clone(&kill_count),
@@ -1331,6 +1492,16 @@ impl TestPane {
             written_bytes: Vec::new(),
         };
         (pane, kill_count)
+    }
+
+    /// Pane whose `max_scrollback` reports `max_sb` as the used
+    /// scrollback length regardless of parser contents. For scroll-sync
+    /// tests that prime the sync arithmetic with a simulated used value
+    /// on an empty parser.
+    fn with_simulated_max(max_sb: usize) -> Self {
+        let mut pane = Self::new(max_sb);
+        pane.reported_max_scrollback = Some(max_sb);
+        pane
     }
 
     fn set_scrollback_value(&mut self, val: usize) {
@@ -1365,7 +1536,16 @@ impl Pane for TestPane {
     }
 
     fn alternate_screen(&mut self) -> bool {
+        // Tests fake the alternate screen either through the field or by
+        // feeding real escape sequences to the parser; either signal
+        // means it is active, so report the two channels as one.
         self.alt_screen
+            || self
+                .parser
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .screen()
+                .alternate_screen()
     }
 
     fn requires_app_routing(&self) -> bool {
@@ -1390,7 +1570,21 @@ impl Pane for TestPane {
     }
 
     fn max_scrollback(&mut self) -> usize {
-        self.max_sb
+        // Like the real `Pty` pane, probe the parser for the exact
+        // retained count (selection rows are combined indexes into
+        // retained-plus-viewport space). Tests simulating a used
+        // scrollback on an empty parser opt into the reported override
+        // via `with_simulated_max`.
+        if let Some(reported) = self.reported_max_scrollback {
+            return reported;
+        }
+        let mut parser = self.parser.lock().unwrap_or_else(|err| err.into_inner());
+        let screen = parser.screen_mut();
+        let original_offset = screen.scrollback();
+        screen.set_scrollback(usize::MAX);
+        let retained = screen.scrollback();
+        screen.set_scrollback(original_offset);
+        retained
     }
 
     fn scrollback_len(&self) -> usize {
@@ -1575,7 +1769,7 @@ mod tests {
     fn scroll_sync_current_sb_zero_genuine_scroll_syncs_scrollback() {
         // current_sb=0, resized=false, view_offset < last_max_scrollback - 1
         // Expect: set_scrollback is called (scrollback becomes non-zero)
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(200)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(200)));
         term.set_last_scrollback(0);
         // last_max_scrollback was 100 from previous render, viewport is at offset 50
         term.set_last_max_scrollback(100);
@@ -1621,7 +1815,7 @@ mod tests {
     fn scroll_sync_current_sb_zero_view_offset_at_last_max_follows_tail() {
         // current_sb=0, view_offset >= last_max_scrollback - 1
         // Expect: scroll_vertical_to(usize::MAX) is called
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(200)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(200)));
         term.set_last_scrollback(0);
         term.set_last_max_scrollback(100);
         let (shared, sb) = run_sync(&mut term, 99);
@@ -1636,7 +1830,7 @@ mod tests {
     #[test]
     fn scroll_sync_current_sb_zero_view_offset_greater_than_last_max_follows_tail() {
         // view_offset > last_max_scrollback - 1 also triggers follow-tail
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(200)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(200)));
         term.set_last_scrollback(0);
         term.set_last_max_scrollback(100);
         let (shared, sb) = run_sync(&mut term, 150);
@@ -1651,7 +1845,7 @@ mod tests {
     #[test]
     fn scroll_sync_current_sb_changed_from_last_pushes_to_viewport() {
         // current_sb != last_scrollback — push internal scrollback to viewport
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(200)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(200)));
         term.pane_mut().set_scrollback(50);
         term.set_last_scrollback(0);
         term.set_last_max_scrollback(200);
@@ -1667,7 +1861,7 @@ mod tests {
     #[test]
     fn scroll_sync_current_sb_matches_last_syncs_from_viewport() {
         // current_sb == last_scrollback > 0 — sync from viewport
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(200)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(200)));
         term.pane_mut().set_scrollback(50);
         term.set_last_scrollback(50);
         term.set_last_max_scrollback(200);
@@ -1684,7 +1878,7 @@ mod tests {
     #[test]
     fn scroll_sync_current_sb_matches_last_viewport_same_does_nothing() {
         // current_sb == last_scrollback AND target_sb == current_sb — no-op
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(200)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(200)));
         term.pane_mut().set_scrollback(100);
         term.set_last_scrollback(100);
         term.set_last_max_scrollback(200);
@@ -1770,7 +1964,7 @@ mod tests {
         // User scrolled up to offset 50, then content grew from 100 to 200
         // current_sb=0, view_offset=50, last_max_scrollback=100
         // Expect: sync from viewport since view_offset < last_max
-        let pane = TestPane::new(200);
+        let pane = TestPane::with_simulated_max(200);
         let mut term = TerminalComponent::from_pane(Box::new(pane));
         term.set_last_scrollback(0);
         term.set_last_max_scrollback(100);
@@ -1786,7 +1980,7 @@ mod tests {
     #[test]
     fn scroll_sync_two_renders_user_scrolls_then_stays_synced() {
         // First render: at bottom, content grows from 0 to 100
-        let pane = TestPane::new(100);
+        let pane = TestPane::with_simulated_max(100);
         let mut term = TerminalComponent::from_pane(Box::new(pane));
         let (handle, shared) = make_handle();
         let area = Rect {
@@ -1818,7 +2012,7 @@ mod tests {
     #[test]
     fn scroll_sync_user_manually_drags_scrollbar() {
         // User drags scrollbar, viewport offset changes independently
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(100)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(100)));
         term.set_last_scrollback(0);
         term.set_last_max_scrollback(100);
         // view_offset=30, but last_max was 100
@@ -1830,11 +2024,11 @@ mod tests {
     fn scroll_sync_user_at_bottom_content_grows_pane_updated() {
         // User at bottom (current_sb=0, view_offset at max), content grows
         // from 100 to 200 between render 1 and render 2
-        let pane = TestPane::new(100);
+        let pane = TestPane::with_simulated_max(100);
         let mut term = TerminalComponent::from_pane(Box::new(pane));
         let _ = run_sync(&mut term, 100);
         // Now grow content: we need a new pane, since TestPane has fixed max_sb
-        let mut pane2 = TestPane::new(200);
+        let mut pane2 = TestPane::with_simulated_max(200);
         pane2.set_scrollback_value(0);
         let mut term2 = TerminalComponent::from_pane(Box::new(pane2));
         term2.set_last_scrollback(0);
@@ -1939,7 +2133,7 @@ mod tests {
             0,
             "empty pane should leave viewport at 0"
         );
-        let pane2 = TestPane::new(100);
+        let pane2 = TestPane::with_simulated_max(100);
         let mut term2 = TerminalComponent::from_pane(Box::new(pane2));
         term2.set_last_scrollback(0);
         term2.set_last_max_scrollback(0);
@@ -1949,6 +2143,253 @@ mod tests {
             shared2.borrow().offset_y,
             100,
             "viewport should follow new content to max"
+        );
+    }
+
+    #[test]
+    fn selection_stays_on_original_text_when_stream_evicts_scrollback() {
+        // Issue #422: with a full scrollback, each appended line evicts the
+        // oldest retained line, so every retained line's combined index
+        // drops by one. A selection stored as combined indexes must shift
+        // with its lines instead of sliding onto newer text.
+        let mut pane = TestPane::new(5);
+        pane.set_parser_size(3, 10);
+        let mut initial = String::new();
+        for i in 0..10 {
+            initial.push_str(&format!("LINE{:02}\r\n", i));
+        }
+        pane.write_to_parser(initial.as_bytes());
+        let parser = pane.parser.clone();
+        let mut term = TerminalComponent::from_pane(Box::new(pane));
+        term.selection_enabled = true;
+
+        // Retained combined rows after LINE00..LINE09 with capacity 5 and a
+        // 3-row viewport: scrollback LINE03..LINE07, rows LINE08, LINE09,
+        // blank. LINE05 is combined row 2 and LINE06 is row 3.
+        term.selection
+            .borrow_mut()
+            .begin_drag(LogicalPosition::new(2, 0));
+        term.selection
+            .borrow_mut()
+            .update_drag(LogicalPosition::new(3, 6));
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE05\nLINE06".to_string()),
+            "selection before streaming appends"
+        );
+
+        // Stream two more lines: LINE03 and LINE04 are evicted, LINE05 and
+        // LINE06 move to combined rows 0 and 1.
+        parser.lock().unwrap().process(b"LINE10\r\nLINE11\r\n");
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE05\nLINE06".to_string()),
+            "selection must stay on the originally selected lines after evictions"
+        );
+
+        // A render pass must not shift the selection a second time.
+        let area = Rect::new(0, 0, 10, 3);
+        let buffer = Buffer::empty(area);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, area);
+        let ctx = ComponentContext::new(true);
+        term.render(
+            &mut backend,
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 3,
+            },
+            &ctx,
+            &mut term_wm_core::hitbox_registry::HitboxRegistry::new(),
+        );
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE05\nLINE06".to_string()),
+            "render must not shift the selection twice"
+        );
+    }
+
+    #[test]
+    fn drag_update_after_evictions_without_render_does_not_double_shift() {
+        // Issue #422 mouse path: streamed output can evict scrollback rows
+        // between renders. The drag update that arrives next writes its
+        // cursor from live pane state, so evictions must sync at mouse
+        // entry; otherwise the anchor stays in the old epoch, the cursor
+        // lands in the new one, and the next render shifts both again.
+        // TestPane reports a fake scrolled viewport through its own
+        // scrollback field: setting it to 2 puts combined rows 3.. on
+        // screen rows 0.., matching the parser rows after the evictions.
+        let mut pane = TestPane::new(5);
+        pane.set_parser_size(3, 10);
+        let mut initial = String::new();
+        for i in 0..10 {
+            initial.push_str(&format!("LINE{:02}\r\n", i));
+        }
+        pane.write_to_parser(initial.as_bytes());
+        let parser = pane.parser.clone();
+        let mut term = TerminalComponent::from_pane(Box::new(pane));
+        term.selection_enabled = true;
+        // Establish the eviction baseline before the drag starts.
+        assert_eq!(term.selection_text(), None);
+
+        let ctx = ComponentContext::new(true).with_screen_area(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 3,
+        });
+        // Screen row 0 maps to logical row 5 (max_scrollback 5 minus
+        // scrollback 0): combined row 5 is LINE08. Dragging to screen
+        // row 1, column 6 selects through LINE09.
+        let _ = term.handle_events(
+            &mouse_event(MouseEventKind::Press(MouseButton::Left), 0, 0),
+            &ctx,
+        );
+        let _ = term.handle_events(
+            &mouse_event(MouseEventKind::Drag(MouseButton::Left), 6, 1),
+            &ctx,
+        );
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE08\nLINE09".to_string()),
+            "drag selection before streaming appends"
+        );
+
+        // Stream two more lines without rendering: LINE03 and LINE04 are
+        // evicted, so LINE08 and LINE09 move to combined rows 3 and 4.
+        parser.lock().unwrap().process(b"LINE10\r\nLINE11\r\n");
+        term.pane_mut().set_scrollback(2);
+
+        // Drag update at the same screen point. In the scrolled viewport
+        // that point is now combined row 4 (LINE09).
+        let _ = term.handle_events(
+            &mouse_event(MouseEventKind::Drag(MouseButton::Left), 6, 1),
+            &ctx,
+        );
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE08\nLINE09".to_string()),
+            "mouse entry must re-anchor the anchor before writing the cursor"
+        );
+
+        // The next render must not shift the already-current cursor again.
+        let area = Rect::new(0, 0, 10, 3);
+        let buffer = Buffer::empty(area);
+        let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, area);
+        term.render(
+            &mut backend,
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 3,
+            },
+            &ctx,
+            &mut term_wm_core::hitbox_registry::HitboxRegistry::new(),
+        );
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE08\nLINE09".to_string()),
+            "render after the drag update must not double-shift the cursor"
+        );
+    }
+
+    #[test]
+    fn selection_survives_alternate_screen_round_trip_without_phantom_shift() {
+        // Alternate-screen counter guard: the parser eviction counter is
+        // per grid (primary N, alternate 0), so a sync that ignored the
+        // mode would store 0 on alt entry and compute a phantom delta
+        // of N on exit, shifting the selection by N rows with zero
+        // actual evictions. A mode switch instead resets the baseline
+        // and clears positions that address the other grid.
+        fn render_once(term: &mut TerminalComponent) {
+            let area = Rect::new(0, 0, 10, 3);
+            let buffer = Buffer::empty(area);
+            let mut backend = term_wm_console::RatatuiBackend::new_simple(buffer, area);
+            let ctx = ComponentContext::new(true);
+            term.render(
+                &mut backend,
+                LayoutRect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 3,
+                },
+                &ctx,
+                &mut term_wm_core::hitbox_registry::HitboxRegistry::new(),
+            );
+        }
+
+        let mut pane = TestPane::new(5);
+        pane.set_parser_size(3, 10);
+        let mut initial = String::new();
+        for i in 0..10 {
+            initial.push_str(&format!("LINE{:02}\r\n", i));
+        }
+        pane.write_to_parser(initial.as_bytes());
+        let parser = pane.parser.clone();
+        let mut term = TerminalComponent::from_pane(Box::new(pane));
+        term.selection_enabled = true;
+
+        // Same retained layout as the stream-eviction test above:
+        // LINE05 and LINE06 are combined rows 2 and 3, and the primary
+        // grid has already evicted rows before the first sync.
+        term.selection
+            .borrow_mut()
+            .begin_drag(LogicalPosition::new(2, 0));
+        term.selection
+            .borrow_mut()
+            .update_drag(LogicalPosition::new(3, 6));
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE05\nLINE06".to_string()),
+            "selection before entering the alternate screen"
+        );
+
+        // Enter the alternate screen (a full-screen app) and render:
+        // the stored selection addresses the primary grid, so the sync
+        // clears it instead of shifting by the counter difference.
+        parser.lock().unwrap().process(b"\x1b[?1049h");
+        render_once(&mut term);
+        assert_eq!(
+            term.selection_text(),
+            None,
+            "selection must clear when the active grid switches"
+        );
+
+        // Leave again and render to re-sync against the primary grid.
+        // No evictions happened on the primary grid during the
+        // excursion, so re-selecting the same lines must land on the
+        // same text (a phantom delta would shift the new selection).
+        parser.lock().unwrap().process(b"\x1b[?1049l");
+        render_once(&mut term);
+        term.selection
+            .borrow_mut()
+            .begin_drag(LogicalPosition::new(2, 0));
+        term.selection
+            .borrow_mut()
+            .update_drag(LogicalPosition::new(3, 6));
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE05\nLINE06".to_string()),
+            "no phantom shift after an alternate-screen round trip"
+        );
+
+        // Normal eviction sync still works after the round trip: one
+        // more streamed line evicts LINE03, and a render must not shift
+        // the selection a second time.
+        parser.lock().unwrap().process(b"LINE10\r\n");
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE05\nLINE06".to_string()),
+            "selection stays on its lines after post-round-trip evictions"
+        );
+        render_once(&mut term);
+        assert_eq!(
+            term.selection_text(),
+            Some("LINE05\nLINE06".to_string()),
+            "render after the round trip must not shift twice"
         );
     }
 
@@ -3357,7 +3798,7 @@ mod tests {
     #[test]
     fn render_screen_exit_suppressed_mode_anchors_to_bottom() {
         let (handle, shared) = make_handle();
-        let mut term = TerminalComponent::from_pane(Box::new(TestPane::new(200)));
+        let mut term = TerminalComponent::from_pane(Box::new(TestPane::with_simulated_max(200)));
         term.last_mode_suppressed_scroll.set(true);
         term.set_last_max_scrollback(200);
         // Normal mode, no alt screen, no Direct Mode
