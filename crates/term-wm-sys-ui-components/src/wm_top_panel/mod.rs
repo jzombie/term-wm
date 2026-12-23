@@ -328,8 +328,18 @@ impl Component<TermWmAction> for WmTopPanelComponent {
             MouseEventKind::Drag(_) | MouseEventKind::Release(_) => {
                 map_bar(self.bar.handle_events(event, ctx))
             }
-            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
-                map_bar(self.bar.handle_events(event, ctx))
+            MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown => {
+                // Wheel over the panel row scrolls the tab bar; vertical wheel
+                // motion maps to horizontal scrolling inside the bar. The
+                // event is always consumed here so it never falls through to
+                // the terminal below, even if the bar ignores a direction.
+                match map_bar(self.bar.handle_events(event, ctx)) {
+                    EventResult::Ignored => EventResult::Consumed,
+                    other => other,
+                }
             }
             _ => EventResult::Consumed,
         }
@@ -851,6 +861,8 @@ mod tests {
             MouseEventKind::Release(MouseButton::Left),
             MouseEventKind::ScrollLeft,
             MouseEventKind::ScrollRight,
+            MouseEventKind::ScrollUp,
+            MouseEventKind::ScrollDown,
         ] {
             let result = p.handle_events(&mouse(kind, 0, 0), &ctx());
             assert!(
@@ -1092,6 +1104,70 @@ mod tests {
     }
 
     #[test]
+    fn wheel_over_panel_scrolls_overflowing_tabs() {
+        let keys = make_keys(8);
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 1,
+        };
+        let mut p = WmTopPanelComponent::new("test-app");
+        push_windows(&mut p, &keys, area);
+        render_panel(&mut p);
+        assert!(
+            p.bar.max_scroll() > 0,
+            "eight tabs must overflow a 40-column panel"
+        );
+        assert_eq!(
+            p.bar.h_scroll(),
+            0,
+            "first tab active, no auto-scroll needed"
+        );
+
+        // Vertical wheel motion over the panel row advances the tab bar.
+        let res = p.handle_events(&mouse(MouseEventKind::ScrollDown, 15, 0), &ctx());
+        assert!(matches!(res, EventResult::Consumed));
+        let scrolled = p.bar.h_scroll();
+        assert!(
+            scrolled > 0,
+            "ScrollDown over the panel must scroll the tabs"
+        );
+
+        let res = p.handle_events(&mouse(MouseEventKind::ScrollUp, 15, 0), &ctx());
+        assert!(matches!(res, EventResult::Consumed));
+        assert!(
+            p.bar.h_scroll() < scrolled,
+            "ScrollUp over the panel must scroll the tabs back"
+        );
+
+        // Scrolling stops at the end of the overflowing list.
+        for _ in 0..16 {
+            p.handle_events(&mouse(MouseEventKind::ScrollDown, 15, 0), &ctx());
+        }
+        assert_eq!(p.bar.h_scroll(), p.bar.max_scroll());
+    }
+
+    #[test]
+    fn wheel_over_panel_without_overflow_does_not_move_tabs() {
+        let keys = make_keys(2);
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 1,
+        };
+        let mut p = WmTopPanelComponent::new("test-app");
+        push_windows(&mut p, &keys, area);
+        render_panel(&mut p);
+        assert_eq!(p.bar.max_scroll(), 0, "two tabs fit without overflowing");
+
+        let res = p.handle_events(&mouse(MouseEventKind::ScrollDown, 15, 0), &ctx());
+        assert!(matches!(res, EventResult::Consumed));
+        assert_eq!(p.bar.h_scroll(), 0);
+    }
+
+    #[test]
     fn inactive_render_cancels_tab_drag() {
         // Companion invariant for #389: the fix lives in the renderer, which
         // skips the inactive stub pass on cramped monocle overlay frames. A
@@ -1288,6 +1364,87 @@ mod tests {
         );
 
         drive_tab_drag(&mut wm, &keys, 100);
+    }
+
+    #[test]
+    fn wheel_over_panel_row_scrolls_tabs_through_dispatch() {
+        // Hover routing end to end (#361): a vertical wheel event over the
+        // panel row must reach the tab bar through WindowManager hit-testing
+        // (no press, hence no mouse capture) and advance the overflowing list.
+        use term_wm_core::components::NoopComponent;
+        use term_wm_core::window::ComponentTag;
+
+        let (mut wm, keys) = make_drag_wm(false, 40);
+        for i in 3..8 {
+            let key = wm.open_window(NoopComponent);
+            wm.set_window_title(key, format!("Window {i}"));
+        }
+        // Opening windows moves focus to the newest one; refocus the first
+        // tab so the bar starts scrolled to the beginning.
+        wm.focus_app_window(keys[0]);
+        render_drag_frame(&mut wm, 40);
+
+        let (before, max_scroll) = {
+            let p = wm
+                .get_semantic_component(ComponentTag::TopPanel)
+                .expect("top panel must be registered");
+            assert!(
+                p.bar.max_scroll() > 0,
+                "eight tabs must overflow a 40-column panel"
+            );
+            (p.bar.h_scroll(), p.bar.max_scroll())
+        };
+        let col = (0..40)
+            .find(|&col| {
+                wm.get_semantic_component(ComponentTag::TopPanel)
+                    .is_some_and(|p| p.hit_test_window(col, 0) == Some(keys[0]))
+            })
+            .expect("first tab must be rendered");
+
+        let dispatch_wheel = |wm: &mut NoopTopPanelWm, kind: MouseEventKind| {
+            let event = mouse(kind, col, 0);
+            let wm_event =
+                term_wm_core::events::core_event_to_wm(&event).expect("mouse event converts");
+            wm.dispatch_mouse(&wm_event)
+        };
+        let bar_h_scroll = |wm: &NoopTopPanelWm| {
+            wm.get_semantic_component(ComponentTag::TopPanel)
+                .expect("top panel must be registered")
+                .bar
+                .h_scroll()
+        };
+
+        let res = dispatch_wheel(&mut wm, MouseEventKind::ScrollDown);
+        assert!(
+            matches!(res, EventResult::Consumed),
+            "wheel over the panel row must be consumed, got {res:?}"
+        );
+        let after_down = bar_h_scroll(&wm);
+        assert!(
+            after_down > before,
+            "ScrollDown over the tabs must advance the list ({before} -> {after_down})"
+        );
+
+        let res = dispatch_wheel(&mut wm, MouseEventKind::ScrollUp);
+        assert!(
+            matches!(res, EventResult::Consumed),
+            "wheel over the panel row must be consumed, got {res:?}"
+        );
+        assert!(
+            bar_h_scroll(&wm) < after_down,
+            "ScrollUp over the tabs must retreat the list"
+        );
+
+        // Repeated wheel ticks clamp at the end of the overflowing list.
+        for _ in 0..16 {
+            dispatch_wheel(&mut wm, MouseEventKind::ScrollDown);
+        }
+        assert_eq!(bar_h_scroll(&wm), max_scroll);
+
+        // The wheel scroll persists across the next frame while the active
+        // tab is unchanged, like any manual tab-bar scroll.
+        render_drag_frame(&mut wm, 40);
+        assert_eq!(bar_h_scroll(&wm), max_scroll);
     }
 
     #[test]
