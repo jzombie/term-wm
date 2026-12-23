@@ -15,6 +15,7 @@ pub const DEFAULT_SUPPORTED_MENU_ACTIONS: &[TermWmAction] = &[
     TermWmAction::NewTerminal,
     TermWmAction::ToggleDebugWindow,
     TermWmAction::ToggleSystemPanel,
+    TermWmAction::ForceRedraw,
     TermWmAction::Help,
     TermWmAction::ExitUi,
     TermWmAction::ToggleMonocle,

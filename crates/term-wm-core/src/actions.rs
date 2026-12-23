@@ -102,6 +102,9 @@ pub enum TermWmAction {
     ToggleDebugWindow,
     ExitUi,
     ToggleSystemPanel,
+    /// Force the host screen to clear and repaint in full (#424): repairs
+    /// a corrupted visual state and re-detects the live terminal size.
+    ForceRedraw,
     SendNotification(String),
 
     // Clipboard
@@ -253,6 +256,7 @@ impl TermWmAction {
     pub fn category(&self) -> Category {
         match self {
             TermWmAction::Quit
+            | TermWmAction::ForceRedraw
             | TermWmAction::CloseHelp
             | TermWmAction::OpenHelp
             | TermWmAction::LinkClicked(_)
@@ -420,6 +424,7 @@ impl fmt::Display for TermWmAction {
             TermWmAction::ToggleDebugWindow => "Toggle Debug Window",
             TermWmAction::ExitUi => "Exit UI",
             TermWmAction::ToggleSystemPanel => "Toggle System Panel",
+            TermWmAction::ForceRedraw => "Force Redraw",
             TermWmAction::SendNotification(_) => "Send Notification",
             TermWmAction::ConfirmAction(_) => "Confirm Action",
             TermWmAction::ClipboardPaste(_) => "Clipboard Paste",
@@ -566,6 +571,7 @@ mod tests {
             (TermWmAction::ToggleDebugWindow, "Toggle Debug Window"),
             (TermWmAction::ExitUi, "Exit UI"),
             (TermWmAction::ToggleSystemPanel, "Toggle System Panel"),
+            (TermWmAction::ForceRedraw, "Force Redraw"),
             (
                 TermWmAction::SendNotification("hi".into()),
                 "Send Notification",

@@ -88,6 +88,7 @@ const DEFAULT_STANDALONE_MENU_ACTIONS: &[TermWmAction] = &[
     TermWmAction::ToggleTiling,
     TermWmAction::NewTerminal,
     TermWmAction::ToggleDebugWindow,
+    TermWmAction::ForceRedraw,
     #[cfg(feature = "session-persistence")]
     TermWmAction::NewWorkspace,
     #[cfg(feature = "session-persistence")]
@@ -1715,6 +1716,7 @@ mod tests {
                 TermWmAction::ToggleTiling,
                 TermWmAction::NewTerminal,
                 TermWmAction::ToggleDebugWindow,
+                TermWmAction::ForceRedraw,
                 TermWmAction::NewWorkspace,
                 TermWmAction::ToggleWorkspaceFollow,
             ],

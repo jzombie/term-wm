@@ -12,6 +12,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 - Selected terminal text now stays on the originally selected lines while output streams in, instead of sliding onto newer lines as old lines leave the scrollback (#422).
 - Window tabs can now be dragged to reorder them in Monocle mode (#389).
 - Closing a window, including exiting its shell, now moves focus to the most recently focused window instead of jumping to the first window (#399).
+- Initial open now detects the full terminal size right away, at startup and when resuming a session, instead of waiting for a key press or mouse movement; stale columns also no longer linger when a session changes width (#341).
+
+### Added
+
+- Force Redraw in the Command Palette clears and repaints the whole screen, repairing corrupted display state and re-detecting the terminal size (#424).
 
 ## [0.10.27-alpha] - 2026-12-22
 

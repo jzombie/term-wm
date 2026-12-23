@@ -587,6 +587,11 @@ impl<C: Component<TermWmAction>, L: WmComponent, O: Overlay<TermWmAction>> Windo
             crate::actions::TermWmAction::ToggleSystemPanel,
         ));
 
+        items.push(mi(
+            "Force Redraw",
+            Some("↻"),
+            crate::actions::TermWmAction::ForceRedraw,
+        ));
         items.push(mi("Help", Some("?"), crate::actions::TermWmAction::Help));
         items.push(mi(
             "Exit UI",
@@ -1043,6 +1048,53 @@ mod tests {
                 })
             )),
             "the executor action must never be a palette entry"
+        );
+    }
+
+    /// #424: the SETTINGS & SYSTEM section offers "Force Redraw" bound to
+    /// `ForceRedraw`, the label matches the action's `Display` string, and
+    /// the default allow-lists admit it (otherwise the palette filter in
+    /// `refresh_palette_items` would drop the entry).
+    #[test]
+    #[serial(wm_menu_items)]
+    fn wm_menu_items_force_redraw_entry() {
+        use crate::components::{MenuDisplayItem, MenuItem};
+        let wm = make_wm::<TestOverlay>();
+
+        let items = wm.wm_menu_items(
+            &[],
+            "",
+            &[],
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+        );
+        let mut entries = items.iter().filter(|entry| {
+            matches!(
+                entry,
+                MenuDisplayItem::Item(MenuItem { label, .. }) if label == "Force Redraw"
+            )
+        });
+        let Some(MenuDisplayItem::Item(MenuItem {
+            action: TermWmAction::ForceRedraw,
+            disabled,
+            ..
+        })) = entries.next()
+        else {
+            panic!("palette must list 'Force Redraw' with ForceRedraw");
+        };
+        assert!(!disabled, "force-redraw entry must be enabled");
+        assert!(
+            entries.next().is_none(),
+            "'Force Redraw' must appear exactly once"
+        );
+        assert_eq!(
+            TermWmAction::ForceRedraw.to_string(),
+            "Force Redraw",
+            "Display string must match the palette label"
+        );
+        assert!(
+            crate::constants::DEFAULT_SUPPORTED_MENU_ACTIONS.contains(&TermWmAction::ForceRedraw),
+            "default allow-list must admit ForceRedraw"
         );
     }
 
