@@ -119,6 +119,49 @@ fn pty_cols_for_host(physical_cols: u16, policy: WrapPolicy, mode: SessionMargin
     cols.max(MIN_TERM_COLS)
 }
 
+/// Resize a parser screen, clearing stranded alternate-screen cells on a
+/// width change. Mirrors `resize_parser_grid` in the PTY engine: alt apps
+/// repaint on SIGWINCH, but diff-based repaints skip default-blank cells,
+/// so cells from the old width (a scrollbar column, say) would otherwise
+/// survive at their old positions. The clear is the fork's direct
+/// grid-cell reset (`clear_alternate_grid`), never synthetic parser bytes.
+pub(crate) fn resize_screen_grid(screen: &mut Screen, rows: u16, cols: u16) {
+    let old_cols = screen.size().1;
+    screen.set_size(rows, cols);
+    if cols != old_cols && screen.alternate_screen() {
+        screen.clear_alternate_grid();
+    }
+}
+
+/// Live-size recheck decision (#341): `queried` is a fresh
+/// `crossterm::terminal::size()` result and `last_known` is the size the
+/// caller has already acted on (`None` when nothing has been told yet, so
+/// the first valid poll always reconciles). Returns the new local geometry
+/// when it differs from `last_known`, so a size captured at connect time
+/// (before the host finished sizing, or before crossterm's reader armed
+/// and a SIGWINCH was lost) heals without waiting for the first input
+/// event. Degenerate reports (failed query, 0 in either dimension) keep
+/// the last known size rather than shrinking the session on a transient
+/// bad read. Non-zero reports clamp up to the minimum grid here, before
+/// the comparison, so callers (`Event::Resize` handling and the loop-top
+/// guard) share identical geometry bounds: a host smaller than the
+/// minimum does not oscillate between clamped committed size and raw
+/// polled size on every iteration.
+fn polled_local_resize(
+    last_known: Option<(u16, u16)>,
+    queried: Option<(u16, u16)>,
+) -> Option<(u16, u16)> {
+    let (cols, rows) = queried?;
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let clamped = (cols.max(MIN_TERM_COLS), rows.max(MIN_TERM_ROWS));
+    if last_known == Some(clamped) {
+        return None;
+    }
+    Some(clamped)
+}
+
 /// Heuristic seed geometry when the terminal size cannot be queried (headless
 /// CI, redirected/`/dev/null` stdio). Overridden by the real attached geometry
 /// at render time; the server clamps to the smallest size across clients.
@@ -824,7 +867,7 @@ pub fn run_session_with_margin_mode(
         let mut parser_lk = parser.lock().unwrap_or_else(|e| e.into_inner());
         let (cur_rows, cur_cols) = parser_lk.screen().size();
         if actual_cols != cur_cols || actual_rows != cur_rows {
-            parser_lk.screen_mut().set_size(actual_rows, actual_cols);
+            resize_screen_grid(parser_lk.screen_mut(), actual_rows, actual_cols);
         }
         drop(parser_lk);
     }
@@ -852,18 +895,45 @@ pub fn run_session_with_margin_mode(
 
     // Spawn background crossterm input thread.
     // Uses poll(INPUT_POLL_MS) so the thread can detect disconnection and exit
-    // promptly when run_session terminates.
+    // promptly when run_session terminates. The thread also polls the live
+    // terminal size (#341): crossterm resize delivery is unreliable at
+    // startup (lost SIGWINCH on Unix, no initial event on Windows), and a
+    // poll only on the main loop would sit behind its blocking `select!`
+    // until unrelated input arrived. Here a settled resize synthesizes an
+    // `Event::Resize` onto the input channel, waking `select!` at once.
+    // `last_told` seeds from the connect-time size the main loop already
+    // initialized itself with (`term_cols`/`term_rows`), never from a fresh
+    // live query at thread start, so a host that settled after connect is
+    // still detected on the first poll.
     std::thread::Builder::new()
         .name("crossterm-input".into())
         .spawn(move || {
+            let mut last_told = Some((term_cols, term_rows));
             loop {
+                if let Some((cols, rows)) =
+                    polled_local_resize(last_told, crossterm::terminal::size().ok())
+                {
+                    if input_tx.send(Event::Resize(cols, rows)).is_err() {
+                        break; // receiver dropped
+                    }
+                    last_told = Some((cols, rows));
+                }
                 match crossterm::event::poll(Duration::from_millis(INPUT_POLL_MS)) {
                     Ok(true) => {
                         if let Ok(crossterm_evt) = crossterm::event::read()
                             && let Some(e) = convert_crossterm_event(crossterm_evt)
-                            && input_tx.send(e).is_err()
                         {
-                            break;
+                            // A crossterm-delivered resize counts as told, so
+                            // the size poll does not emit the same one again.
+                            // Record it clamped, matching the geometry the
+                            // main loop commits, so a sub-minimum report
+                            // cannot look like a fresh change to the poll.
+                            if let Event::Resize(w, h) = e {
+                                last_told = Some((w.max(MIN_TERM_COLS), h.max(MIN_TERM_ROWS)));
+                            }
+                            if input_tx.send(e).is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(false) => continue,
@@ -873,9 +943,13 @@ pub fn run_session_with_margin_mode(
         })
         .map_err(|e| io::Error::other(format!("spawn input thread: {e}")))?;
 
-    // Initial full-frame render. `render_cache` is owned by this session scope:
-    // returning (or rebinding to another channel) drops it, so the next
-    // attach repaints fully.
+    // Initial full-frame render, forced immediately after connect (#424):
+    // `clear_display` clears any stale host content and repaints every row,
+    // which also covers a host size that settled after the connect-time
+    // query (#341; the loop-top recheck corrects the geometry itself).
+    // `render_cache` is owned by this session scope: returning (or
+    // rebinding to another channel) drops it, so the next attach repaints
+    // fully.
     let mut render_cache = RenderCache::new();
     // Physical target dimensions for the serializer; updated on local
     // resize events. These are this viewer's own terminal rows/cols, NOT
@@ -894,7 +968,7 @@ pub fn run_session_with_margin_mode(
             screen,
             local_rows,
             local_cols,
-            false,
+            true,
             &mut render_cache,
         )?;
     }
@@ -983,7 +1057,7 @@ pub fn run_session_with_margin_mode(
                     let mut parser_lk = shared_parser.lock().unwrap_or_else(|e| e.into_inner());
                     let (cur_rows, cur_cols) = parser_lk.screen().size();
                     if cur_cols != cols || cur_rows != rows {
-                        parser_lk.screen_mut().set_size(rows, cols);
+                        resize_screen_grid(parser_lk.screen_mut(), rows, cols);
                         return true;
                     }
                 }
@@ -995,6 +1069,36 @@ pub fn run_session_with_margin_mode(
         let resized = apply_pending_resize(&pane.shared_parser());
         force_render |= resized;
         clear_display |= resized;
+
+        // Live-size recheck (#341), secondary guard: the input thread is
+        // the primary waker (it synthesizes `Event::Resize` onto the input
+        // channel), but this loop-top poll also retries a resize whose
+        // `pane.resize` failed transiently. Local geometry commits only on
+        // success; on error the old size stays in `local_cols`/`local_rows`,
+        // so the next iteration's poll re-detects the mismatch and retries
+        // instead of the new size being silently lost.
+        if let Some((cols, rows)) = polled_local_resize(
+            Some((local_cols, local_rows)),
+            crossterm::terminal::size().ok(),
+        ) {
+            let size = PtySize {
+                rows,
+                cols: pty_cols_for_host(cols, WrapPolicy::production(), margin_mode),
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            match pane.resize(size) {
+                Ok(()) => {
+                    local_cols = cols;
+                    local_rows = rows;
+                    force_render = true;
+                    clear_display = true;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "resize request failed on PTY pane");
+                }
+            }
+        }
 
         // Workspace rebind: server told us to switch channels.
         // Checked BEFORE the blocking select so the signal is never stuck
@@ -1145,19 +1249,26 @@ pub fn run_session_with_margin_mode(
                     }
                 }
                 Event::Resize(w, h) => {
-                    local_cols = w.max(MIN_TERM_COLS);
-                    local_rows = h.max(MIN_TERM_ROWS);
                     let size = PtySize {
                         rows: h.max(MIN_TERM_ROWS),
                         cols: pty_cols_for_host(w, WrapPolicy::production(), margin_mode),
                         pixel_width: 0,
                         pixel_height: 0,
                     };
-                    if let Err(err) = pane.resize(size) {
-                        tracing::warn!(error = %err, "resize request failed on PTY pane");
+                    // Commit local geometry only on success, matching the
+                    // loop-top guard: on error the stale size stays put and
+                    // the next poll retries the resize.
+                    match pane.resize(size) {
+                        Ok(()) => {
+                            local_cols = w.max(MIN_TERM_COLS);
+                            local_rows = h.max(MIN_TERM_ROWS);
+                            force_render = true;
+                            clear_display = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "resize request failed on PTY pane");
+                        }
                     }
-                    force_render = true;
-                    clear_display = true;
                 }
                 Event::Paste(text) => {
                     let mut wrapped = Vec::with_capacity(text.len() + BRACKETED_PASTE_OVERHEAD);
@@ -1330,6 +1441,88 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use term_wm_events::{KeyCode, KeyEvent, MouseButton, MouseEvent};
+
+    /// #341: the live-size recheck heals a connect-time size that missed
+    /// the host's final geometry, while unchanged and degenerate reports
+    /// never disturb the session size.
+    #[test]
+    fn polled_local_resize_decisions() {
+        // Grown after connect (lost SIGWINCH / host still sizing).
+        assert_eq!(
+            polled_local_resize(Some((80, 24)), Some((200, 50))),
+            Some((200, 50))
+        );
+        // Shrunken likewise re-asserts.
+        assert_eq!(
+            polled_local_resize(Some((200, 50)), Some((80, 24))),
+            Some((80, 24))
+        );
+        // Unchanged: no re-assert traffic.
+        assert_eq!(polled_local_resize(Some((80, 24)), Some((80, 24))), None);
+        // Failed query keeps the last known size.
+        assert_eq!(polled_local_resize(Some((80, 24)), None), None);
+        // Degenerate zero reports keep the last known size.
+        assert_eq!(polled_local_resize(Some((80, 24)), Some((0, 24))), None);
+        assert_eq!(polled_local_resize(Some((80, 24)), Some((80, 0))), None);
+        assert_eq!(polled_local_resize(Some((80, 24)), Some((0, 0))), None);
+        // Nothing told yet: the first valid poll always reconciles, even
+        // when it matches a size a caller queried for its own init.
+        assert_eq!(polled_local_resize(None, Some((80, 24))), Some((80, 24)));
+        assert_eq!(polled_local_resize(None, None), None);
+        assert_eq!(polled_local_resize(None, Some((0, 0))), None);
+        // Sub-minimum non-zero reports clamp to the minimum grid before
+        // comparison, matching `Event::Resize` handling: already at the
+        // clamped size means no re-assert (no oscillation), and a change
+        // to a sub-minimum size reports the clamped pair.
+        assert_eq!(
+            polled_local_resize(Some((MIN_TERM_COLS, MIN_TERM_ROWS)), Some((1, 1))),
+            None
+        );
+        assert_eq!(
+            polled_local_resize(Some((80, 24)), Some((1, 1))),
+            Some((MIN_TERM_COLS, MIN_TERM_ROWS))
+        );
+        assert_eq!(
+            polled_local_resize(Some((80, 24)), Some((1, 24))),
+            Some((MIN_TERM_COLS, 24))
+        );
+        assert_eq!(
+            polled_local_resize(None, Some((1, 1))),
+            Some((MIN_TERM_COLS, MIN_TERM_ROWS))
+        );
+    }
+
+    /// Width changes in the alternate screen clear stranded cells through
+    /// the fork's direct reset (mirrors the PTY engine's resize path);
+    /// the main screen keeps its reflowed content.
+    #[test]
+    fn resize_screen_grid_clears_alt_cells_on_width_change() {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(b"\x1b[?1049hHELLO");
+        let screen = parser.screen_mut();
+        assert!(screen.alternate_screen());
+        resize_screen_grid(screen, 24, 40);
+        assert_eq!(screen.size(), (24, 40));
+        assert!(
+            screen.contents().trim().is_empty(),
+            "alt cells cleared on width change: {:?}",
+            screen.contents()
+        );
+    }
+
+    #[test]
+    fn resize_screen_grid_keeps_main_screen_content() {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(b"HELLO");
+        let screen = parser.screen_mut();
+        assert!(!screen.alternate_screen());
+        resize_screen_grid(screen, 24, 40);
+        assert!(
+            screen.contents().contains("HELLO"),
+            "main-screen content survives width change: {:?}",
+            screen.contents()
+        );
+    }
 
     #[test]
     fn probe_due_gating() {

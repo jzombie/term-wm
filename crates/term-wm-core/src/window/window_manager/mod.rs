@@ -299,6 +299,37 @@ impl MonocleMode {
     }
 }
 
+/// A side effect latched by the window manager for the runner to apply to
+/// the driver or render target. This is the tail of the action pipeline:
+/// `TermWmAction` dispatch mutates WM state and queues one of these
+/// effects, and the runner drains them (`take_mouse_capture_change` and
+/// friends, or the force-redraw check) exactly once. A new runner-visible
+/// side effect adds a variant here, not another `*_dirty`/`*_pending`
+/// bool field. Same-kind entries coalesce latest-wins, matching the
+/// semantics the individual dirty flags had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WmPendingEffect {
+    MouseCaptureChanged(bool),
+    ClipboardChanged(bool),
+    WindowSelectionChanged(bool),
+    ForceRedraw,
+}
+
+impl WmPendingEffect {
+    fn same_kind(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::MouseCaptureChanged(_), Self::MouseCaptureChanged(_))
+                | (Self::ClipboardChanged(_), Self::ClipboardChanged(_))
+                | (
+                    Self::WindowSelectionChanged(_),
+                    Self::WindowSelectionChanged(_)
+                )
+                | (Self::ForceRedraw, Self::ForceRedraw)
+        )
+    }
+}
+
 pub struct WindowManager<
     C: Component<TermWmAction> + 'static,
     L: WmComponent = crate::components::NoopWmComponent,
@@ -342,9 +373,7 @@ pub struct WindowManager<
     capture_deadline: Option<Instant>,
     pending_deadline: Option<Instant>,
     mouse_capture_enabled: bool,
-    mouse_capture_dirty: bool,
     window_selection_enabled: bool,
-    window_selection_dirty: bool,
     /// Consumer-layer feature toggle: whether mouse selections may be copied
     /// to the clipboard.  Driven by the command palette (`ToggleClipboardMode`)
     /// and propagated to components via `set_selection_enabled`.  This is
@@ -354,7 +383,9 @@ pub struct WindowManager<
     /// [`term_clipboard::Clipboard::set`], and has no effect on
     /// the clipboard subsystem's backends.
     clipboard_enabled: bool,
-    clipboard_dirty: bool,
+    /// Runner-bound side effects latched since the last drain; see
+    /// [`WmPendingEffect`].
+    pending_effects: Vec<WmPendingEffect>,
     selection_active: bool,
     selection_dragging: bool,
     selection_text: Option<String>,
@@ -910,14 +941,12 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
             capture_deadline: None,
             pending_deadline: None,
             mouse_capture_enabled,
-            mouse_capture_dirty: false,
             clipboard_enabled: config.clipboard_enabled,
-            clipboard_dirty: false,
+            pending_effects: Vec::new(),
             selection_active: false,
             selection_dragging: false,
             selection_text: None,
             window_selection_enabled: config.window_selection_enabled,
-            window_selection_dirty: false,
             hint_visibility: config.hint_visibility,
             config,
             command_menu_opened_at: None,
@@ -2269,12 +2298,30 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
         self.config.mouse_focus_click_enabled = enabled;
     }
 
+    /// Queue a runner-bound effect, coalescing latest-wins per kind so
+    /// repeated mutations before the next drain apply only their newest
+    /// value (the semantics the old per-effect dirty flags had).
+    fn push_pending_effect(&mut self, effect: WmPendingEffect) {
+        self.pending_effects
+            .retain(|queued| !queued.same_kind(effect));
+        self.pending_effects.push(effect);
+    }
+
+    /// Remove and return the queued effect matching `template`'s kind.
+    fn take_pending_effect(&mut self, template: WmPendingEffect) -> Option<WmPendingEffect> {
+        let pos = self
+            .pending_effects
+            .iter()
+            .position(|queued| queued.same_kind(template))?;
+        Some(self.pending_effects.remove(pos))
+    }
+
     pub fn set_mouse_capture_enabled(&mut self, enabled: bool) {
         if self.mouse_capture_enabled == enabled {
             return;
         }
         self.mouse_capture_enabled = enabled;
-        self.mouse_capture_dirty = true;
+        self.push_pending_effect(WmPendingEffect::MouseCaptureChanged(enabled));
         if !enabled {
             self.clear_capture();
         }
@@ -2282,27 +2329,37 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
 
     pub fn toggle_mouse_capture(&mut self) {
         self.mouse_capture_enabled = !self.mouse_capture_enabled;
-        self.mouse_capture_dirty = true;
+        self.push_pending_effect(WmPendingEffect::MouseCaptureChanged(
+            self.mouse_capture_enabled,
+        ));
         if !self.mouse_capture_enabled {
             self.clear_capture();
         }
     }
 
     pub fn take_mouse_capture_change(&mut self) -> Option<bool> {
-        if self.mouse_capture_dirty {
-            self.mouse_capture_dirty = false;
-            Some(self.mouse_capture_enabled)
-        } else {
-            None
+        match self.take_pending_effect(WmPendingEffect::MouseCaptureChanged(false)) {
+            Some(WmPendingEffect::MouseCaptureChanged(enabled)) => Some(enabled),
+            _ => None,
         }
     }
 
+    /// Latch a force-redraw request (#424), e.g. from the command palette.
+    pub fn request_force_redraw(&mut self) {
+        self.push_pending_effect(WmPendingEffect::ForceRedraw);
+    }
+
+    /// Consume a latched force-redraw request. Returns `true` exactly once
+    /// per request so the runner repairs the render target a single time.
+    pub fn take_force_redraw_request(&mut self) -> bool {
+        self.take_pending_effect(WmPendingEffect::ForceRedraw)
+            .is_some()
+    }
+
     pub fn take_clipboard_change(&mut self) -> Option<bool> {
-        if self.clipboard_dirty {
-            self.clipboard_dirty = false;
-            Some(self.clipboard_enabled)
-        } else {
-            None
+        match self.take_pending_effect(WmPendingEffect::ClipboardChanged(false)) {
+            Some(WmPendingEffect::ClipboardChanged(enabled)) => Some(enabled),
+            _ => None,
         }
     }
 
@@ -2376,15 +2433,13 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
             return;
         }
         self.window_selection_enabled = enabled;
-        self.window_selection_dirty = true;
+        self.push_pending_effect(WmPendingEffect::WindowSelectionChanged(enabled));
     }
 
     pub fn take_window_selection_change(&mut self) -> Option<bool> {
-        if self.window_selection_dirty {
-            self.window_selection_dirty = false;
-            Some(self.window_selection_enabled)
-        } else {
-            None
+        match self.take_pending_effect(WmPendingEffect::WindowSelectionChanged(false)) {
+            Some(WmPendingEffect::WindowSelectionChanged(enabled)) => Some(enabled),
+            _ => None,
         }
     }
 
@@ -2393,7 +2448,7 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
             return;
         }
         self.clipboard_enabled = enabled;
-        self.clipboard_dirty = true;
+        self.push_pending_effect(WmPendingEffect::ClipboardChanged(enabled));
         for overlay in self.overlays.values_mut() {
             overlay.set_selection_enabled(enabled);
         }

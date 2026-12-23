@@ -85,7 +85,7 @@ impl Pane for RemotePane {
         };
         {
             let mut parser = self.parser.lock().unwrap_or_else(|err| err.into_inner());
-            parser.screen_mut().set_size(actual_rows, actual_cols);
+            crate::resize_screen_grid(parser.screen_mut(), actual_rows, actual_cols);
         }
         Ok(())
     }
