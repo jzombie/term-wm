@@ -13,19 +13,22 @@ BASELINE_OUT := coverage-baseline.txt
 
 coverage:
 	cargo llvm-cov clean --workspace
-	cargo llvm-cov $(COVERAGE_ARGS) --lcov --output-path $(LCOV_OUT)
-	cargo llvm-cov $(COVERAGE_ARGS) --summary-only
+	cargo llvm-cov $(COVERAGE_ARGS) --no-report
+	cargo llvm-cov report --workspace --lcov --output-path $(LCOV_OUT)
+	cargo llvm-cov report --workspace --summary-only
 
 coverage-baseline:
 	cargo llvm-cov clean --workspace
-	cargo llvm-cov $(COVERAGE_ARGS) --lcov --output-path $(LCOV_OUT)
-	@cargo llvm-cov $(COVERAGE_ARGS) --summary-only 2>&1 | tee $(BASELINE_OUT)
+	cargo llvm-cov $(COVERAGE_ARGS) --no-report
+	cargo llvm-cov report --workspace --lcov --output-path $(LCOV_OUT)
+	cargo llvm-cov report --workspace --summary-only > $(BASELINE_OUT)
+	@cat $(BASELINE_OUT)
 
 coverage-main:
 	@mkdir -p .build
 	@git worktree remove --force $(MAIN_WORKTREE) 2>/dev/null || true
 	git worktree add $(MAIN_WORKTREE) main
-	cd $(MAIN_WORKTREE) && cargo llvm-cov clean --workspace && cargo llvm-cov $(COVERAGE_ARGS) --lcov --output-path $(LCOV_OUT) && cargo llvm-cov $(COVERAGE_ARGS) --summary-only
+	cd $(MAIN_WORKTREE) && cargo llvm-cov clean --workspace && cargo llvm-cov $(COVERAGE_ARGS) --no-report && cargo llvm-cov report --workspace --lcov --output-path $(LCOV_OUT) && cargo llvm-cov report --workspace --summary-only
 	git worktree remove --force $(MAIN_WORKTREE)
 
 coverage-clean:

@@ -190,8 +190,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
-          cargo llvm-cov --workspace --all-features --summary-only > coverage-summary.txt
+          cargo llvm-cov --workspace --all-features --no-report
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info
+          cargo llvm-cov report --workspace --summary-only > coverage-summary.txt
           cat coverage-summary.txt
 
       - name: Parse coverage summary
