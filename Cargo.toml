@@ -63,7 +63,11 @@ release_publish_crates_io = true
 release_github_release = true
 release_notes_addendum = """
 > [!WARNING]
-> Before upgrading, stop the running `term-wm` first: open the `Command Palette` and choose `Stop Gateway Daemon`. Skipping this step is not fatal, but the older process is orphaned and must be stopped manually.
+> Stop the running `term-wm` before upgrading (`Command Palette` → `Stop Gateway Daemon`).
+>
+> Skipping this is not fatal, but leaves the old process orphaned; stop it manually.
+>
+> `cargo install` and the install scripts use different locations: neither upgrades the other.
 """
 
 # Promotion to main (separate from the release config above): the staging
