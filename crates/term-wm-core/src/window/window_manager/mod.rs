@@ -299,6 +299,37 @@ impl MonocleMode {
     }
 }
 
+/// A side effect latched by the window manager for the runner to apply to
+/// the driver or render target. This is the tail of the action pipeline:
+/// `TermWmAction` dispatch mutates WM state and queues one of these
+/// effects, and the runner drains them (`take_mouse_capture_change` and
+/// friends, or the force-redraw check) exactly once. A new runner-visible
+/// side effect adds a variant here, not another `*_dirty`/`*_pending`
+/// bool field. Same-kind entries coalesce latest-wins, matching the
+/// semantics the individual dirty flags had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WmPendingEffect {
+    MouseCaptureChanged(bool),
+    ClipboardChanged(bool),
+    WindowSelectionChanged(bool),
+    ForceRedraw,
+}
+
+impl WmPendingEffect {
+    fn same_kind(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::MouseCaptureChanged(_), Self::MouseCaptureChanged(_))
+                | (Self::ClipboardChanged(_), Self::ClipboardChanged(_))
+                | (
+                    Self::WindowSelectionChanged(_),
+                    Self::WindowSelectionChanged(_)
+                )
+                | (Self::ForceRedraw, Self::ForceRedraw)
+        )
+    }
+}
+
 pub struct WindowManager<
     C: Component<TermWmAction> + 'static,
     L: WmComponent = crate::components::NoopWmComponent,
@@ -342,9 +373,7 @@ pub struct WindowManager<
     capture_deadline: Option<Instant>,
     pending_deadline: Option<Instant>,
     mouse_capture_enabled: bool,
-    mouse_capture_dirty: bool,
     window_selection_enabled: bool,
-    window_selection_dirty: bool,
     /// Consumer-layer feature toggle: whether mouse selections may be copied
     /// to the clipboard.  Driven by the command palette (`ToggleClipboardMode`)
     /// and propagated to components via `set_selection_enabled`.  This is
@@ -354,7 +383,9 @@ pub struct WindowManager<
     /// [`term_clipboard::Clipboard::set`], and has no effect on
     /// the clipboard subsystem's backends.
     clipboard_enabled: bool,
-    clipboard_dirty: bool,
+    /// Runner-bound side effects latched since the last drain; see
+    /// [`WmPendingEffect`].
+    pending_effects: Vec<WmPendingEffect>,
     selection_active: bool,
     selection_dragging: bool,
     selection_text: Option<String>,
@@ -607,6 +638,12 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
                 if *self.focus.current() == key {
                     self.select_fallback_focus();
                 }
+                // Prune the minimized window from the focus ring right
+                // away, mirroring the `Unmapped` arm below, so it cannot
+                // linger at the front of the ring history or be picked
+                // as a later fallback focus (#399). Restoring via
+                // `Iconic -> Mapped` re-adds it through `focus_add`.
+                self.remove_from_focus_ring(key);
                 self.detach_from_tiling_layout(key);
             }
             (WindowState::Iconic, WindowState::Mapped) => {
@@ -643,10 +680,16 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
                 self.managed_draw_order.retain(|x| *x != key);
                 self.regions.remove(key);
                 self.scroll.remove(&key);
-                self.remove_from_focus_ring(key);
+                // Resolve focus through the single fallback resolver
+                // before removing `key` from the ring, so the resolver
+                // (which checks window eligibility) is the one decision
+                // maker here; the ring `set_order` fallback in
+                // `remove_from_focus_ring` then only prunes history
+                // (#399).
                 if *self.focus.current() == key {
                     self.select_fallback_focus();
                 }
+                self.remove_from_focus_ring(key);
                 self.detach_from_tiling_layout(key);
             }
             (WindowState::Unmapped, WindowState::Mapped) => {
@@ -898,14 +941,12 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
             capture_deadline: None,
             pending_deadline: None,
             mouse_capture_enabled,
-            mouse_capture_dirty: false,
             clipboard_enabled: config.clipboard_enabled,
-            clipboard_dirty: false,
+            pending_effects: Vec::new(),
             selection_active: false,
             selection_dragging: false,
             selection_text: None,
             window_selection_enabled: config.window_selection_enabled,
-            window_selection_dirty: false,
             hint_visibility: config.hint_visibility,
             config,
             command_menu_opened_at: None,
@@ -1097,14 +1138,18 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
         self.tap_swap_state.as_ref().and_then(|s| s.target_key)
     }
 
-    /// Remove a key from the focus ring's order (called after closing a window).
+    /// Remove a key from the focus ring's order (called after closing a
+    /// window or minimizing it). Retained keys must also be
+    /// focus-eligible, so `FocusRing::set_order` can never fall back to
+    /// an `Iconic` (minimized) or `Unmapped` window when the current
+    /// window is pruned (#399).
     fn remove_from_focus_ring(&mut self, key: WindowKey) {
         let order: Vec<WindowKey> = self
             .focus
             .order()
             .iter()
             .copied()
-            .filter(|k| *k != key)
+            .filter(|k| *k != key && self.is_focus_eligible(*k))
             .collect();
         self.focus.set_order(order);
     }
@@ -2253,12 +2298,30 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
         self.config.mouse_focus_click_enabled = enabled;
     }
 
+    /// Queue a runner-bound effect, coalescing latest-wins per kind so
+    /// repeated mutations before the next drain apply only their newest
+    /// value (the semantics the old per-effect dirty flags had).
+    fn push_pending_effect(&mut self, effect: WmPendingEffect) {
+        self.pending_effects
+            .retain(|queued| !queued.same_kind(effect));
+        self.pending_effects.push(effect);
+    }
+
+    /// Remove and return the queued effect matching `template`'s kind.
+    fn take_pending_effect(&mut self, template: WmPendingEffect) -> Option<WmPendingEffect> {
+        let pos = self
+            .pending_effects
+            .iter()
+            .position(|queued| queued.same_kind(template))?;
+        Some(self.pending_effects.remove(pos))
+    }
+
     pub fn set_mouse_capture_enabled(&mut self, enabled: bool) {
         if self.mouse_capture_enabled == enabled {
             return;
         }
         self.mouse_capture_enabled = enabled;
-        self.mouse_capture_dirty = true;
+        self.push_pending_effect(WmPendingEffect::MouseCaptureChanged(enabled));
         if !enabled {
             self.clear_capture();
         }
@@ -2266,27 +2329,37 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
 
     pub fn toggle_mouse_capture(&mut self) {
         self.mouse_capture_enabled = !self.mouse_capture_enabled;
-        self.mouse_capture_dirty = true;
+        self.push_pending_effect(WmPendingEffect::MouseCaptureChanged(
+            self.mouse_capture_enabled,
+        ));
         if !self.mouse_capture_enabled {
             self.clear_capture();
         }
     }
 
     pub fn take_mouse_capture_change(&mut self) -> Option<bool> {
-        if self.mouse_capture_dirty {
-            self.mouse_capture_dirty = false;
-            Some(self.mouse_capture_enabled)
-        } else {
-            None
+        match self.take_pending_effect(WmPendingEffect::MouseCaptureChanged(false)) {
+            Some(WmPendingEffect::MouseCaptureChanged(enabled)) => Some(enabled),
+            _ => None,
         }
     }
 
+    /// Latch a force-redraw request (#424), e.g. from the command palette.
+    pub fn request_force_redraw(&mut self) {
+        self.push_pending_effect(WmPendingEffect::ForceRedraw);
+    }
+
+    /// Consume a latched force-redraw request. Returns `true` exactly once
+    /// per request so the runner repairs the render target a single time.
+    pub fn take_force_redraw_request(&mut self) -> bool {
+        self.take_pending_effect(WmPendingEffect::ForceRedraw)
+            .is_some()
+    }
+
     pub fn take_clipboard_change(&mut self) -> Option<bool> {
-        if self.clipboard_dirty {
-            self.clipboard_dirty = false;
-            Some(self.clipboard_enabled)
-        } else {
-            None
+        match self.take_pending_effect(WmPendingEffect::ClipboardChanged(false)) {
+            Some(WmPendingEffect::ClipboardChanged(enabled)) => Some(enabled),
+            _ => None,
         }
     }
 
@@ -2360,15 +2433,13 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
             return;
         }
         self.window_selection_enabled = enabled;
-        self.window_selection_dirty = true;
+        self.push_pending_effect(WmPendingEffect::WindowSelectionChanged(enabled));
     }
 
     pub fn take_window_selection_change(&mut self) -> Option<bool> {
-        if self.window_selection_dirty {
-            self.window_selection_dirty = false;
-            Some(self.window_selection_enabled)
-        } else {
-            None
+        match self.take_pending_effect(WmPendingEffect::WindowSelectionChanged(false)) {
+            Some(WmPendingEffect::WindowSelectionChanged(enabled)) => Some(enabled),
+            _ => None,
         }
     }
 
@@ -2377,7 +2448,7 @@ impl<C: Component<TermWmAction> + 'static, L: WmComponent, O: Overlay<TermWmActi
             return;
         }
         self.clipboard_enabled = enabled;
-        self.clipboard_dirty = true;
+        self.push_pending_effect(WmPendingEffect::ClipboardChanged(enabled));
         for overlay in self.overlays.values_mut() {
             overlay.set_selection_enabled(enabled);
         }
@@ -4054,6 +4125,11 @@ mod tests {
         wm.restore_minimized(keys[0]);
         assert_eq!(wm.window_state(keys[0]), Some(WindowState::Mapped));
 
+        // Minimizing the focused window cycled focus to keys[1] (#399), so
+        // focus the restored window explicitly, as the FocusWindow action
+        // path does, before shifting focus away from it below.
+        wm.focus_window_key(keys[0]);
+
         // Focus the OTHER window → triggers auto-unmaximize on keys[0]
         wm.focus_window_key(keys[1]);
         assert_eq!(wm.focused_window(), keys[1]);
@@ -4435,9 +4511,16 @@ mod tests {
         wm.focus.set_order(Vec::new());
         wm.select_fallback_focus();
 
-        // Populated order → selects first item
+        // Populated order with no recorded history yet: `set_order`
+        // above leaves current on keys[1] (its first item), and the
+        // fallback picks the first other eligible window (#399).
         let keys = make_keys(&mut wm, 2);
         wm.focus.set_order(vec![keys[1], keys[0]]);
+        wm.select_fallback_focus();
+        assert_eq!(*wm.focus.current(), keys[0]);
+
+        // That shift recorded keys[1] in the ring history, so the next
+        // fallback returns to the most recently focused window.
         wm.select_fallback_focus();
         assert_eq!(*wm.focus.current(), keys[1]);
     }
@@ -4609,6 +4692,222 @@ mod tests {
 
         // Fallback on an empty ring — should not panic
         wm.select_fallback_focus();
+    }
+
+    fn make_fallback_wm() -> WindowManager<TestComponent> {
+        WindowManager::<TestComponent>::with_config(
+            WmConfig::default(),
+            Arc::new(AppContext::new("test", "0.0.0")),
+            None,
+            crate::window::LayerManager::new(),
+            std::collections::HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn close_window_focuses_most_recently_focused_window() {
+        // Focus history keys[0] -> keys[2] -> keys[1], then close
+        // keys[1]. The most recently focused window is keys[2], which is
+        // neither the ring predecessor of keys[1] (keys[0]) nor the
+        // first remaining window (keys[0]) (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 4);
+
+        wm.focus_window_key(keys[2]);
+        wm.focus_window_key(keys[1]);
+        wm.close_window(keys[1]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "closing the focused window focuses the most recently focused window"
+        );
+
+        // Closing keys[2] next returns to keys[0]: it was focused before
+        // keys[1] in the surviving history (keys[3] was never focused).
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "the next close follows the surviving most-recent history"
+        );
+    }
+
+    #[test]
+    fn close_window_focuses_sole_history_entry() {
+        // Only one explicit focus change from the initial window, so the
+        // recorded history holds just that initial window. Closing the
+        // focused window still leaves focus on an eligible window
+        // instead of the closed one (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[2]);
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "the sole history entry receives focus"
+        );
+    }
+
+    #[test]
+    fn close_unfocused_window_keeps_focus() {
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[1]);
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[1],
+            "closing a window behind the focused one leaves focus unchanged"
+        );
+
+        wm.close_window(keys[0]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[1],
+            "closing a window ahead of the focused one leaves focus unchanged"
+        );
+    }
+
+    #[test]
+    fn minimize_focused_window_focuses_most_recent_window() {
+        // Same unified resolver as close: history keys[0] -> keys[2],
+        // then minimize keys[2] focuses keys[0], not its ring
+        // predecessor keys[1] (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[2]);
+        wm.minimize_window(keys[2]);
+        assert_eq!(
+            wm.window_state(keys[2]),
+            Some(WindowState::Iconic),
+            "minimized window is iconic"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "minimizing the focused window focuses the most recently focused window"
+        );
+    }
+
+    #[test]
+    fn rebuild_focus_ring_falls_back_to_most_recent_window() {
+        // Pruning the focused window from the ring during a layout pass
+        // goes through the same ring history: focus history
+        // keys[0] -> keys[2] -> keys[1], then pruning keys[1] focuses
+        // keys[2], not the first active window keys[0] (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 4);
+
+        wm.focus_window_key(keys[2]);
+        wm.focus_window_key(keys[1]);
+        wm.rebuild_focus_ring(&[keys[0], keys[2], keys[3]]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "pruned focus falls back to the most recently focused remaining window"
+        );
+    }
+
+    #[test]
+    fn close_last_mapped_window_does_not_focus_minimized_window() {
+        // Minimize the focused window, then close the only remaining
+        // mapped window without a layout pass in between. Focus must
+        // not land on the minimized window through the ring prune
+        // fallback (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 2);
+
+        wm.focus_window_key(keys[0]);
+        wm.minimize_window(keys[0]);
+        assert_eq!(
+            wm.window_state(keys[0]),
+            Some(WindowState::Iconic),
+            "keys[0] is minimized"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[1],
+            "minimizing the focused window focuses keys[1]"
+        );
+
+        wm.close_window(keys[1]);
+        assert_ne!(
+            *wm.focus.current(),
+            keys[0],
+            "closing the last mapped window must not focus the minimized window"
+        );
+        assert!(
+            !wm.focus.order().contains(&keys[0]),
+            "the minimized window stays out of the focus ring"
+        );
+    }
+
+    #[test]
+    fn unfocused_restore_after_minimize_does_not_steal_later_fallback() {
+        // Focus history keys[0] -> keys[2] -> keys[1], minimize keys[1]
+        // (focus falls back to keys[2]), then restore keys[1] without
+        // focusing it. Closing keys[2] afterwards must fall back to
+        // keys[0], the most recently focused window, not to keys[1]
+        // just because keys[1] sat at the front of the ring history
+        // while minimized (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[0]);
+        wm.focus_window_key(keys[2]);
+        wm.focus_window_key(keys[1]);
+        wm.minimize_window(keys[1]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "minimizing keys[1] focuses the most recently focused window"
+        );
+
+        wm.restore_minimized(keys[1]);
+        assert_eq!(
+            wm.window_state(keys[1]),
+            Some(WindowState::Mapped),
+            "keys[1] is restored"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "restoring without focusing leaves focus on keys[2]"
+        );
+
+        wm.close_window(keys[2]);
+        assert_eq!(
+            wm.focused_window(),
+            keys[0],
+            "the later close falls back to keys[0], not the restored keys[1]"
+        );
+    }
+
+    #[test]
+    fn rebuild_focus_ring_excludes_iconic_windows() {
+        // An `Iconic` key handed to `rebuild_focus_ring` must not
+        // re-enter the ring or receive focus through the `set_order`
+        // fallback (#399).
+        let mut wm = make_fallback_wm();
+        let keys = mapped_keys(&mut wm, 3);
+
+        wm.focus_window_key(keys[2]);
+        wm.minimize_window(keys[0]);
+        wm.rebuild_focus_ring(&[keys[0], keys[1], keys[2]]);
+
+        assert!(
+            !wm.focus.order().contains(&keys[0]),
+            "the minimized window stays out of the rebuilt focus ring"
+        );
+        assert_eq!(
+            wm.focused_window(),
+            keys[2],
+            "focus stays on the mapped window"
+        );
     }
 
     #[test]
@@ -6397,10 +6696,16 @@ mod tests {
             Some(&target_key),
             "Restored window must be top of draw order"
         );
+        // Minimizing the focused target moved focus to the secondary
+        // window through the unified fallback (#399; the only recorded
+        // history entry was the initial placeholder, so the first
+        // eligible window won), and restoring alone does not steal focus
+        // back; the FocusWindow action focuses the restored window
+        // explicitly.
         assert_eq!(
             *wm.focus.current(),
-            target_key,
-            "Restored window must have focus"
+            secondary_key,
+            "Focus stays on the fallback window after restore"
         );
     }
 

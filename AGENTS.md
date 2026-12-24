@@ -167,6 +167,11 @@ Committed Toolchain Config
   previously used for wholesale overrides was deleted outright and must not
   be reintroduced under any name.
 
+Windows CRT-Static Builds
+- For building Windows binaries that do not require the Microsoft C++
+  Redistributable (#446), see `docs/development.md` ("Building for
+  Windows").
+
 Changelog Style
 - Entries must be user-facing: describe what the user sees changed (added, fixed, changed), not how it was implemented.
 - One bullet per user-noticeable change, 1–2 lines max, single declarative sentence with the issue or PR number in parentheses (e.g., `Fixed: short-lived workspace queries no longer stall when one window is busy (#319)`).

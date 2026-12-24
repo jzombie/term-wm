@@ -219,6 +219,15 @@ impl<C: Component<TermWmAction>, L: WmComponent, O: Overlay<TermWmAction>> Windo
         }
     }
 
+    /// True when the top panel draws as an overlay instead of claiming
+    /// layout rows: cramped monocle with no tab outline active. This is
+    /// the single predicate the render paths share, so the embedded pass
+    /// in `render_panels` and the overlay pass in `render_overlays` can
+    /// never drift apart (#389).
+    pub fn renders_top_panel_as_overlay(&self) -> bool {
+        self.is_monocle_cramped() && !self.is_tab_outline_active()
+    }
+
     /// Cycle monocle mode: Auto → On → Off → Auto.
     pub fn toggle_monocle(&mut self) {
         self.monocle_mode = self.monocle_mode.cycle();

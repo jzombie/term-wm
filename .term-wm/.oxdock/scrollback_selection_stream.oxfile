@@ -1,0 +1,39 @@
+# Manual regression stream for issue #422: selected terminal text must stay
+# on the selected lines while streamed output evicts scrollback rows.
+# Run via the "ox: scrollback selection stream (manual regression)" task in
+# .term-wm/tasks.json, or directly:
+#   term-wm --util oxdock .term-wm/.oxdock/scrollback_selection_stream.oxfile
+#
+# Steps: the fill phase floods the pane with MARKER-1..MARKER-20000 (many
+# times the scrollback capacity, so evictions are running). The script then
+# waits for ENTER so you can scroll up and select MARKER-19990 through
+# MARKER-19995. The stream phase appends MARKER-20001..MARKER-22000 at
+# 20 lines/sec (~100 seconds). Afterwards copy the selection: it must still
+# read MARKER-19990..MARKER-19995. The bug slid it onto newer lines.
+INHERIT_ENV [TERM_WM_EXE, TERM_WM_PID]
+WORKSPACE LOCAL
+
+ECHO "Issue #422 manual regression: selection must not slide while streaming."
+ECHO "Fill phase: MARKER-1 .. MARKER-20000"
+
+LET $i: INT = 1
+WHILE $i <= 20000 {
+    ECHO "MARKER-{{ $i }}"
+    $i = $i + 1
+}
+
+ECHO "Fill complete. Scroll up and select MARKER-19990 through MARKER-19995,"
+ECHO "then press ENTER here to start the stream phase (MARKER-20001 onward)."
+LET $ready: STRING = ""
+PROMPT $ready "Selection ready? Press ENTER:" "y"
+ECHO "Stream phase starting. Watch the selection; copy it when streaming ends."
+
+$i = 20001
+WHILE $i <= 22000 {
+    ECHO "MARKER-{{ $i }}"
+    $i = $i + 1
+    SLEEP 50ms
+}
+
+ECHO "Stream complete. Copy your selection now: it must still read"
+ECHO "MARKER-19990 through MARKER-19995 (issue #422 regression check)."

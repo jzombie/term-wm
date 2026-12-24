@@ -88,6 +88,7 @@ const DEFAULT_STANDALONE_MENU_ACTIONS: &[TermWmAction] = &[
     TermWmAction::ToggleTiling,
     TermWmAction::NewTerminal,
     TermWmAction::ToggleDebugWindow,
+    TermWmAction::ForceRedraw,
     #[cfg(feature = "session-persistence")]
     TermWmAction::NewWorkspace,
     #[cfg(feature = "session-persistence")]
@@ -1715,6 +1716,7 @@ mod tests {
                 TermWmAction::ToggleTiling,
                 TermWmAction::NewTerminal,
                 TermWmAction::ToggleDebugWindow,
+                TermWmAction::ForceRedraw,
                 TermWmAction::NewWorkspace,
                 TermWmAction::ToggleWorkspaceFollow,
             ],
@@ -2134,6 +2136,32 @@ mod tests {
         assert!(
             app.wm().window_state(key).is_none(),
             "non-task window must be closed"
+        );
+    }
+
+    /// Shell exit (typing `exit`) takes the same unified close path and
+    /// focuses the most recently focused window, not the first tab (#399).
+    /// Focus history here is keys[2] then keys[1]; exiting keys[1] must
+    /// return focus to keys[2], even though keys[0] is now first.
+    #[test]
+    fn on_terminal_exited_focuses_most_recently_focused_window() {
+        let mut app = TermWmApp::<NoopComponent>::new_custom(AppContext::new("test", "0.0.0"));
+        let keys: Vec<_> = (0..4)
+            .map(|_| app.open_window(AppRootComponent::Custom(NoopComponent)))
+            .collect();
+
+        app.wm().focus_window_key(keys[2]);
+        app.wm().focus_window_key(keys[1]);
+        app.on_terminal_exited(keys[1]);
+
+        assert!(
+            app.wm().window_state(keys[1]).is_none(),
+            "exited non-task window must be closed"
+        );
+        assert_eq!(
+            app.wm().focused_window(),
+            keys[2],
+            "shell exit must focus the most recently focused window"
         );
     }
 

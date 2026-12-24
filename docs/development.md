@@ -78,6 +78,14 @@ make coverage-clean       # remove the worktree and coverage artifacts
 
 Prerequisites (once): `rustup component add llvm-tools-preview` and `cargo install cargo-llvm-cov` (or `cargo binstall cargo-llvm-cov`). Coverage output is written to `lcov.info` (git-ignored). The workflow mirrors the CI commands exactly, so a local run reproduces the Coveralls numbers up to platform differences.
 
+## Building for Windows
+
+Tools used for Windows binaries that do not require the Microsoft C++ Redistributable (#446):
+
+- MSVC: targets `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, with `-C target-feature=+crt-static` (the release pipeline sets this via `RUSTFLAGS`; see `.github/workflows/release.yml`).
+
+- MinGW-w64: target `x86_64-pc-windows-gnu`, linker `x86_64-w64-mingw32-gcc` (Homebrew `mingw-w64` on macOS), used for manual cross-compile from macOS.
+
 ## Declarative Component Trees with `view!`
 
 `term-wm` ships a "dumb" `view!` macro that builds component trees declaratively: it expands to ordinary, fully-monomorphized component constructors, with no runtime tree, reactivity, or reconciliation:

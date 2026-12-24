@@ -161,6 +161,9 @@ fn dispatch_action<
         TermWmAction::ToggleWindowSelection => app.wm().toggle_window_selection(),
         TermWmAction::ToggleDebugWindow => app.toggle_debug_window(),
         TermWmAction::ToggleSystemPanel => app.toggle_system_panel(),
+        // Latch only: the runner owns the render target, so it consumes
+        // the request at the top of its next iteration and repairs there.
+        TermWmAction::ForceRedraw => app.wm().request_force_redraw(),
         TermWmAction::FocusWindow(k) => {
             if app.wm().window_state(k) == Some(crate::window::WindowState::Iconic) {
                 app.wm()
@@ -455,6 +458,16 @@ where
             // The None branch checks take_redraw_request() to arm the pacer;
             // the Some(event) branch arms directly via notify_pending.
             if state_changed {
+                driver.request_redraw();
+            }
+
+            // Force Redraw (#424): a palette dispatch latched a request on
+            // the WM. Repair clears the host screen and resets the diff
+            // cache, so the next frame repaints in full; that draw also
+            // re-queries the live terminal size, which heals a stale
+            // initial size (#341) without waiting for a resize event.
+            if app.wm().take_force_redraw_request() {
+                output.repair()?;
                 driver.request_redraw();
             }
 
@@ -2817,6 +2830,18 @@ mod power_calibration_tests {
         dispatch_action(&mut app, k1, TermWmAction::OpenCommandPalette, &mut queue);
         dispatch_action(&mut app, k1, TermWmAction::ToggleDebugWindow, &mut queue);
         dispatch_action(&mut app, k1, TermWmAction::ToggleSystemPanel, &mut queue);
+
+        // ForceRedraw (#424) latches a one-shot request for the runner to
+        // repair the render target on its next iteration.
+        dispatch_action(&mut app, k1, TermWmAction::ForceRedraw, &mut queue);
+        assert!(
+            app.wm.take_force_redraw_request(),
+            "ForceRedraw must latch a redraw request"
+        );
+        assert!(
+            !app.wm.take_force_redraw_request(),
+            "redraw latch must consume exactly once"
+        );
 
         // Quit arm (default open_exit_confirm requests quit on the WM).
         dispatch_action(&mut app, k1, TermWmAction::Quit, &mut queue);

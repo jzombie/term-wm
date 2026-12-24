@@ -93,11 +93,48 @@ impl Drop for BackgroundConsoleReader {
     }
 }
 
+/// Resize event to synthesize when a live size poll disagrees with the
+/// last size the consumer was told about. Crossterm resize delivery is
+/// not reliable at startup: a host resize that lands before crossterm's
+/// reader arms (lost SIGWINCH on Unix, no initial event on Windows) is
+/// never replayed, so the consumer would keep the size it first queried
+/// until the first input event forced a redraw (#341). Polling
+/// `terminal::size()` here (one ioctl/console query per cycle) closes
+/// that gap. Degenerate reports (failed query, 0 in either dimension)
+/// synthesize nothing and keep the last known size.
+fn polled_resize(last_told: Option<(u16, u16)>, polled: Option<(u16, u16)>) -> Option<Event> {
+    let (cols, rows) = polled?;
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    if last_told == Some((cols, rows)) {
+        return None;
+    }
+    Some(Event::Resize(cols, rows))
+}
+
 /// The background thread body: poll crossterm, translate, forward raw events.
 fn input_loop(tx: Sender<Event>, shutdown: Arc<AtomicBool>) {
+    // Seed with `None`: this thread has told the consumer nothing yet, so
+    // the first valid live poll must emit one Resize to reconcile the
+    // consumer with the host's settled size. Seeding from a live
+    // `terminal::size()` query here would invert the startup race (#341):
+    // a host that resized after the consumer's own init query but before
+    // this thread ran would be recorded as already-told, and the consumer
+    // would never learn the new size. The one startup Resize this emits
+    // when the size never changed is an idempotent re-assert.
+    let mut last_told: Option<(u16, u16)> = None;
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
+        }
+        if let Some(evt) = polled_resize(last_told, crossterm::terminal::size().ok()) {
+            if let Event::Resize(cols, rows) = evt {
+                last_told = Some((cols, rows));
+            }
+            if tx.send(evt).is_err() {
+                break; // receiver dropped
+            }
         }
         match crossterm::event::poll(CROSSTERM_POLL_INTERVAL) {
             Ok(true) => {
@@ -108,6 +145,9 @@ fn input_loop(tx: Sender<Event>, shutdown: Arc<AtomicBool>) {
                         else {
                             continue; // unrecognized key — drop the event
                         };
+                        if let Event::Resize(cols, rows) = core_evt {
+                            last_told = Some((cols, rows));
+                        }
                         if tx.send(core_evt).is_err() {
                             break; // receiver dropped
                         }
@@ -149,6 +189,38 @@ mod tests {
             BackgroundConsoleReader::from_receiver(rx, handle, Arc::new(AtomicBool::new(false)));
         let rcv = src.receiver();
         (tx, src, rcv)
+    }
+
+    /// #341: a live poll that disagrees with the last size told to the
+    /// consumer synthesizes exactly one Resize; unchanged and degenerate
+    /// reports synthesize nothing.
+    #[test]
+    fn polled_resize_decisions() {
+        // Host settled on a new size after startup (lost resize event).
+        assert!(
+            matches!(
+                polled_resize(Some((80, 24)), Some((200, 50))),
+                Some(Event::Resize(200, 50))
+            ),
+            "grown size must synthesize one Resize"
+        );
+        // Startup seed: nothing told yet, so the first good poll tells
+        // even if it equals the size the consumer queried for its init.
+        assert!(
+            matches!(
+                polled_resize(None, Some((120, 40))),
+                Some(Event::Resize(120, 40))
+            ),
+            "first good poll must synthesize a Resize"
+        );
+        // Unchanged: nothing to synthesize.
+        assert!(polled_resize(Some((80, 24)), Some((80, 24))).is_none());
+        // Failed query keeps the last known size.
+        assert!(polled_resize(Some((80, 24)), None).is_none());
+        assert!(polled_resize(None, None).is_none());
+        // Degenerate zero reports keep the last known size.
+        assert!(polled_resize(Some((80, 24)), Some((0, 24))).is_none());
+        assert!(polled_resize(Some((80, 24)), Some((80, 0))).is_none());
     }
 
     #[test]
