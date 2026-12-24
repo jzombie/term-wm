@@ -61,6 +61,10 @@ release_installer_variant = "generic"
 release_build_args = ["--all-features"]
 release_publish_crates_io = true
 release_github_release = true
+release_notes_addendum = """
+> [!WARNING]
+> Before upgrading, stop the running term-wm first: open the `Command Palette` and choose Stop Gateway Daemon. Skipping this step is not fatal, but the older process is orphaned and must be stopped manually.
+"""
 
 # Promotion to main (separate from the release config above): the staging
 # branch promotions originate from, the branch promotions target, and the
