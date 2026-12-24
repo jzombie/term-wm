@@ -25,9 +25,7 @@ on:
 jobs:
   release:
     permissions: {contents: write}
-    # TODO: Use pre-compiled pipeline and upgrade internal oxdock repo once it lands
-    # uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@v0.57.0-alpha
-    uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@pre-release
+    uses: jzombie/rust-oxdock/.github/workflows/generic-release.yml@v0.57.0-alpha
     secrets:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     with:
